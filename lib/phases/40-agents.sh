@@ -85,7 +85,7 @@ agent_tgrep() {
 }
 
 phase_agents() {
-  local list=${DEN_AGENTS:-opencode claude cortex} os failed=""
+  local list=${DEN_AGENTS:-opencode claude cortex tgrep} os failed=""
 
   os=$(den_os)
 
