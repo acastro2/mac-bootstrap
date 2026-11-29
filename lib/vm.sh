@@ -661,6 +661,21 @@ den_pair_guest_port() { # den_pair_guest_port VM
 
 # den_pair_stop_forward REX: stop the recorded forward and close leftovers.
 # Returns 1 when a listener is still on the port.
+# The VM's Rex server can hold several sessions, and then `rex forward` with
+# no --session fails ("default is ambiguous"). The forward's tunnel block
+# lives in its own session, so it never lands in a work session.
+DEN_PAIR_SESSION=den-pair
+
+den_pair_session() {
+  local rex=$1
+  if den_vm_to 20 "$rex" -S vm session list --json 2>/dev/null |
+    grep -q "\"label\": *\"$DEN_PAIR_SESSION\""; then
+    return 0
+  fi
+  den_vm_to 20 "$rex" -S vm session new "$DEN_PAIR_SESSION" --window forward \
+    -- sleep infinity >/dev/null 2>&1
+}
+
 den_pair_stop_forward() {
   local rex=$1 left port=""
   if den_pair_load; then
@@ -681,7 +696,8 @@ den_pair_stop_forward() {
       fi
     fi
   fi
-  den_vm_to 20 "$rex" -S vm forward close --orphaned >/dev/null 2>&1 || true
+  den_vm_to 20 "$rex" -S vm forward close -s "$DEN_PAIR_SESSION" --orphaned \
+    >/dev/null 2>&1 || true
   rm -f "$(den_pair_state_file)"
   [ -n "$port" ] || return 0
   left=$(den_pair_listeners "$port")
@@ -778,8 +794,11 @@ den_vm_pair() {
     if [ -n "$(den_pair_listeners "$port")" ]; then
       den_die "port $port is in use by another process; set VM_PAIR_PORT in ~/.config/den/local.env"
     fi
+    den_pair_session "$rex" ||
+      den_die "could not create the $DEN_PAIR_SESSION Rex session in the VM"
     ui_step "opening a forward $ip:$port to the guest's OpenCode port $gport"
-    nohup "$rex" -S vm forward new -L "$ip:$port:127.0.0.1:$gport" \
+    nohup "$rex" -S vm forward new -s "$DEN_PAIR_SESSION" \
+      -L "$ip:$port:127.0.0.1:$gport" \
       >"$DEN_STATE_DIR/pair.log" 2>&1 </dev/null &
     pid=$!
     printf 'pid=%s\nip=%s\nport=%s\n' "$pid" "$ip" "$port" >"$(den_pair_state_file)"
