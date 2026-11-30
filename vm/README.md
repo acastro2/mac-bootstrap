@@ -59,6 +59,9 @@ alone: the login agent brings the VM back within a minute.
 Run `burn` inside the guest when it is starved. It kills at once, with no
 prompt, and then stops every Docker container.
 
+- **Never touches** the OpenCode server, the Rex server, Claude Code or the
+  harness serve. It matches them by command line too, so a renamed binary,
+  a node/bun shim or a versioned name (`2.1.331`) is still kept.
 - **Keeps:** agents (`claude`, `opencode`) and their MCP servers, pane shells
   (Rex, SSH, tmux), the VS Code server, Obsidian sync, editors and viewers
   (vim, nvim, less, htop and so on), and infrastructure (systemd, dbus, sshd,
