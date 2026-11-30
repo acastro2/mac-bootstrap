@@ -25,7 +25,7 @@
 # Modes: (none) everything; --step one VM step; --heal one heal pass (its
 # exit code); --open-line PATH one bridge request.
 # Test seams: VM_UP_ONCE, VM_UP_WAIT, VM_UP_BOOTSTRAP, VM_UP_STATE_DIR, REX_CLI,
-#             VM_UP_SESSION_TIMEOUT.
+#             VM_UP_SESSION_TIMEOUT, VM_UP_RECHECK_WAIT.
 set -u
 
 VM="${AGENT_VM:-agent}"
@@ -100,6 +100,26 @@ vm_status() {
   printf '%s' "${s:-}"
 }
 
+# One bad answer ("Broken" while the host agent stalls, or empty) is often
+# a false alarm that clears in seconds. Ask again before the caller acts.
+# Sets CONFIRMED_STATUS (not a subshell: the log line must reach the log).
+confirm_status() {
+  local s tries=0 seen
+  s=$(vm_status)
+  seen="${s:-<empty>}"
+  while [ -z "$s" ] || [ "$s" = Broken ]; do
+    [ "$tries" -ge 3 ] && break
+    sleep "${VM_UP_RECHECK_WAIT:-10}"
+    s=$(vm_status)
+    seen="$seen, ${s:-<empty>}"
+    tries=$((tries + 1))
+  done
+  if [ "$tries" -gt 0 ]; then
+    log "status check: answers [$seen] after $tries re-checks"
+  fi
+  CONFIRMED_STATUS=$s
+}
+
 relay_up() { to_run 10 curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:$PORT/version" >/dev/null 2>&1; }
 guest_relay_up() {
   to_run 20 limactl shell "$VM" -- curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:$PORT/version" >/dev/null 2>&1
@@ -135,7 +155,8 @@ vm_step() {
     state_set last-status no-limactl
     return 1
   fi
-  s=$(vm_status)
+  confirm_status
+  s=$CONFIRMED_STATUS
   if [ "$s" = Running ]; then
     shown=$(state_get last-status)
     if [ "$shown" != Running ]; then
