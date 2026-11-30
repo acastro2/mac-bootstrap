@@ -174,11 +174,22 @@ FILENAME == f2 { b[$1] = $2; next }
   rm -f "$t1" "$t2"
 }
 
-# render_table PLAN PSFILE CPUFILE: the kill list as an aligned table, sorted by
-# RSS then CPU, with a totals row and the summary line. PLAN is KILL lines,
-# PSFILE is "pid rss-KiB etime", CPUFILE is "pid cpu%" ("-" = gone).
-render_table() { # render_table PLAN PSFILE CPUFILE
-  awk -v f1="$1" -v f2="$2" -v f3="$3" '
+# render_table PLAN PSFILE CPUFILE TBLFILE: the kill list as a boxed table,
+# grouped by owning agent (subtotal per group, groups by RSS), rows by RSS then
+# CPU, with a totals row and the summary line. PLAN is KILL lines, PSFILE is
+# "pid rss-KiB etime", CPUFILE is "pid cpu%" ("-" = gone), TBLFILE is the TAB
+# process table (pid ppid user comm args). Color only on a terminal.
+# Strings are padded before color and borders are added: mawk length() counts bytes.
+render_table() { # render_table PLAN PSFILE CPUFILE TBLFILE
+  local color=0
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then color=1; fi
+  awk -v f1="$1" -v f2="$2" -v f3="$3" -v f4="$4" -v color="$color" '
+FILENAME == f4 {
+  n4 = split($0, t, "\t"); q = t[1]
+  tpp[q] = t[2]; tcm[q] = t[4]
+  a = t[5]; for (i = 6; i <= n4; i++) a = a " " t[i]
+  targs[q] = a; next
+}
 FILENAME == f1 {
   if ($1 != "KILL" || ($2 in seen)) next
   seen[$2] = 1; ids[++n] = $2; cm[$2] = $3
@@ -196,6 +207,64 @@ function kc(p) {
   if (why[p] != "tofu") return "kill " p
   return (cm[p] == "tofu" || cm[p] == "terraform") ? "kill -INT " p : "# ends with its tofu"
 }
+function base(s) { sub(/ .*/, "", s); sub(/.*\//, "", s); return s }
+# pname(p): real program from args: argv0 basename; past node/bun/deno/python
+# flags, python -m X gives X, else the next arg basename. Falls back to comm.
+function pname(p,   nt, tk, i, b, py, r) {
+  if (!(p in targs)) return substr(cm[p], 1, 20)
+  nt = split(targs[p], tk, " "); b = base(tk[1]); r = b
+  py = (b ~ /^python[0-9.]*$/)
+  if (py || b == "node" || b == "bun" || b == "deno") {
+    i = 2
+    while (i <= nt && tk[i] ~ /^-/) {
+      if (py && tk[i] == "-m" && tk[i + 1] != "") { i++; r = tk[i]; i = nt + 2; break }
+      i++
+    }
+    if (i <= nt) r = base(tk[i])
+  }
+  if (r == "") r = cm[p]
+  return substr(r, 1, 20)
+}
+function isag(q,   c, a, a0, a1) {
+  c = tcm[q]; a = targs[q]
+  a0 = base(a); sub(/^[^ ]+ +/, "", a); a1 = base(a)
+  return c == "claude" || c == "opencode" || c ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ ||
+    a0 == "claude" || a0 == "opencode" || a1 == "claude" || a1 == "opencode" ||
+    index(targs[q], "/claude/versions/") > 0
+}
+# owner(p): label of the nearest agent ancestor of p, or the orphan group.
+function owner(p,   q, g, a, k, s, f, id) {
+  q = tpp[p]
+  for (g = 0; q != "" && (q in tcm) && g < 4096; g++) {
+    if (isag(q)) {
+      a = targs[q]; a0 = base(a); a1 = a; sub(/^[^ ]+ +/, "", a1); a1 = base(a1)
+      k = (tcm[q] == "opencode" || a0 == "opencode" || a1 == "opencode") ? "opencode" : "claude"
+      s = k " " q
+      if (match(targs[q], /--(session|resume)[ =][^ ]+/)) {
+        f = substr(targs[q], RSTART, RLENGTH); id = f
+        sub(/[ =].*/, "", f); sub(/^[^ =]+[ =]/, "", id)
+        s = s " " f " " substr(id, 1, 12)
+      }
+      return s
+    }
+    q = tpp[q]
+  }
+  return "no agent (orphans and your jobs)"
+}
+function wmax(k, s) { if (length(s) > W[k]) W[k] = length(s) }
+function paint(c, s) { return (color + 0 && c != "") ? c s esc "[0m" : s }
+function border(l, m, r,   s, k, d, i) {
+  s = l
+  for (k = 1; k <= 7; k++) {
+    d = ""; for (i = 0; i < W[k] + 2; i++) d = d "─"
+    s = s d (k < 7 ? m : r)
+  }
+  print s
+}
+# line(c1..c7, st, cc): cells are already padded plain text; st colors the row, cc the CPU cell.
+function line(c1, c2, c3, c4, c5, c6, c7, st, cc) {
+  print "│ " paint(st, c1) " │ " paint(st, c2) " │ " paint(cc != "" ? cc : st, c3) " │ " paint(st, c4) " │ " paint(st, c5) " │ " paint(st, c6) " │ " paint(st, c7) " │"
+}
 END {
   if (n == 0) { print "burn: nothing to kill"; exit }
   # insertion sort: RSS desc, then CPU desc
@@ -205,36 +274,55 @@ END {
            (rss[ids[j]] + 0 == rss[x] + 0 && cv(ids[j]) < cv(x)))) { ids[j + 1] = ids[j]; j-- }
     ids[j + 1] = x
   }
-  wp = 3; wg = 7; wc = 4; wr = 7; wa = 3
+  # group every killed pid under its nearest agent ancestor
   for (i = 1; i <= n; i++) {
-    p = ids[i]; m = int(rss[p] / 1024); tr += m; tk += rss[p]; if (cv(p) >= 0) tc += cv(p)
-    if (length(p) > wp) wp = length(p)
-    if (length(cm[p]) > wg) wg = length(cm[p])
-    if (length(cs(p)) > wc) wc = length(cs(p))
-    if (length(m) > wr) wr = length(m)
-    e = (p in et) ? et[p] : "-"; if (length(e) > wa) wa = length(e)
+    p = ids[i]; g = owner(p); own[p] = g
+    if (!(g in gk)) { gl[++ng] = g; gk[g] = 0 }
+    gk[g] += rss[p]; gn[g]++; gc[g] += (cv(p) >= 0 ? cv(p) : 0)
+    tk += rss[p]; tc += (cv(p) >= 0 ? cv(p) : 0)
   }
-  tl = "TOTAL  " n " processes"; ts = sprintf("%.1f", tc); tm = int(tk / 1024)
-  if (length(tl) > wp + 2 + wg) wg = length(tl) - wp - 2
-  if (length(ts) > wc) wc = length(ts)
-  if (length(tm) > wr) wr = length(tm)
-  ww = 3; wk = 9
+  for (i = 2; i <= ng; i++) {
+    x = gl[i]; j = i - 1
+    while (j >= 1 && gk[gl[j]] < gk[x]) { gl[j + 1] = gl[j]; j-- }
+    gl[j + 1] = x
+  }
+  ts = sprintf("%.1f", tc); tm = int(tk / 1024)
+  # widths from the plain text
+  W[1] = 3; W[2] = 7; W[3] = 4; W[4] = 7; W[5] = 3; W[6] = 3; W[7] = 9
   for (i = 1; i <= n; i++) {
-    if (length(why[ids[i]]) > ww) ww = length(why[ids[i]])
-    if (length(kc(ids[i])) > wk) wk = length(kc(ids[i]))
+    p = ids[i]; prg[p] = pname(p)
+    wmax(1, p); wmax(2, prg[p]); wmax(3, cs(p)); wmax(4, int(rss[p] / 1024))
+    wmax(5, (p in et) ? et[p] : "-"); wmax(6, why[p]); wmax(7, kc(p))
   }
-  tw = wp + 2 + wg + 2 + wc + 2 + wr + 2 + wa + 2 + ww + 2 + wk
-  rule = ""; for (i = 1; i <= tw; i++) rule = rule "-"
-  print pad("PID", wp, 1) "  " pad("PROGRAM", wg, 0) "  " pad("CPU%", wc, 1) "  " pad("RSS MiB", wr, 1) "  " pad("AGE", wa, 0) "  " pad("WHY", ww, 0) "  KILL WITH"
-  print rule
-  for (i = 1; i <= n; i++) {
-    p = ids[i]; e = (p in et) ? et[p] : "-"
-    print pad(p, wp, 1) "  " pad(cm[p], wg, 0) "  " pad(cs(p), wc, 1) "  " pad(int(rss[p] / 1024), wr, 1) "  " pad(e, wa, 0) "  " pad(why[p], ww, 0) "  " kc(p)
+  wmax(1, n); wmax(2, "TOTAL"); wmax(2, "subtotal"); wmax(3, ts); wmax(4, tm)
+  for (i = 1; i <= ng; i++) {
+    g = gl[i]; wmax(1, gn[g]); wmax(3, sprintf("%.1f", gc[g])); wmax(4, int(gk[g] / 1024))
   }
-  print rule
-  print pad(tl, wp + 2 + wg, 0) "  " pad(ts, wc, 1) "  " pad(tm, wr, 1)
+  tw = 18; for (k = 1; k <= 7; k++) tw += W[k]
+  for (i = 1; i <= ng; i++) if (length(gl[i]) > tw) { W[7] += length(gl[i]) - tw; tw = length(gl[i]) }
+  esc = sprintf("%c", 27)
+  B = esc "[1m"; D = esc "[2m"; R = esc "[31m"; Y = esc "[33m"
+  border("┌", "┬", "┐")
+  line(pad("PID", W[1], 1), pad("PROGRAM", W[2], 0), pad("CPU%", W[3], 1), pad("RSS MiB", W[4], 1), pad("AGE", W[5], 0), pad("WHY", W[6], 0), pad("KILL WITH", W[7], 0), B)
+  for (i = 1; i <= ng; i++) {
+    g = gl[i]
+    border("├", "┴", "┤")
+    print "│ " paint(B, pad(g, tw, 0)) " │"
+    border("├", "┬", "┤")
+    for (r = 1; r <= n; r++) {
+      p = ids[r]; if (own[p] != g) continue
+      st = (cv(p) < 1) ? D : ""
+      cc = cv(p) >= 50 ? R : (cv(p) >= 10 ? Y : st)
+      line(pad(p, W[1], 1), pad(prg[p], W[2], 0), pad(cs(p), W[3], 1), pad(int(rss[p] / 1024), W[4], 1), pad((p in et) ? et[p] : "-", W[5], 0), pad(why[p], W[6], 0), pad(kc(p), W[7], 0), st, cc)
+    }
+    border("├", "┼", "┤")
+    line(pad(gn[g], W[1], 1), pad("subtotal", W[2], 0), pad(sprintf("%.1f", gc[g]), W[3], 1), pad(int(gk[g] / 1024), W[4], 1), pad("", W[5], 0), pad("", W[6], 0), pad("", W[7], 0), B)
+  }
+  border("├", "┼", "┤")
+  line(pad(n, W[1], 1), pad("TOTAL", W[2], 0), pad(ts, W[3], 1), pad(tm, W[4], 1), pad("", W[5], 0), pad("", W[6], 0), pad("", W[7], 0), B)
+  border("└", "┴", "┘")
   printf "burn: %d process(es) to kill, %d MiB RSS, %s%% CPU now\n", n, tm, ts
-}' "$1" "$2" "$3"
+}' "$1" "$2" "$3" "$4"
 }
 
 K_PIDS=()
@@ -321,7 +409,7 @@ main() {
     say "sampling CPU for 1 s..."
     sample_cpu "$plan" >"$cpu"
   fi
-  render_table "$plan" "$rss" "$cpu"
+  render_table "$plan" "$rss" "$cpu" "$tbl"
 
   if [ "$mode" = dry ]; then
     say "dry run: nothing killed, no container stopped"
