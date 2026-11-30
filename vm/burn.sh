@@ -31,10 +31,31 @@ function istofu(p,   g) {
   }
   return 0
 }
-function isagent(c) { return c == "claude" || c == "opencode" || c ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ }
-function isinfra(c) {
+# prog(p): the program basename of pid, from argv0, or from argv1 when argv0 is
+# a runtime (node, bun): a shim or an update can change comm, not the program.
+function prog(p,   a, b, t) {
+  a = ar[p]; gsub(/\t/, " ", a); sub(/^ +/, "", a)
+  b = a; sub(/ .*/, "", b); sub(/.*\//, "", b)
+  if (b == "node" || b == "bun" || b == "deno") {
+    t = a; sub(/^[^ ]+ +/, "", t)
+    while (t ~ /^-/) sub(/^[^ ]+ */, "", t) # skip runtime flags
+    sub(/ .*/, "", t); sub(/.*\//, "", t); b = t
+  }
+  return b
+}
+# isagent(pid): claude and opencode under any comm (claude runs as its
+# version, e.g. 2.1.331), including the opencode server and claude --print.
+function isagent(p,   c, b) {
+  c = cm[p]; b = prog(p)
+  return c == "claude" || c == "opencode" || c ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ ||
+    b == "claude" || b == "opencode" || index(ar[p], "/claude/versions/") > 0
+}
+# isinfra(pid): never touched. rex server and the harness serve by args too.
+function isinfra(p,   c) {
+  c = cm[p]
   return c == "systemd" || c == "(sd-pam)" || c == "dbus-daemon" || c == "rex" || c == "sshd" ||
-    c == "ssh-agent" || c == "gpg-agent" || c == "tmux"
+    c == "ssh-agent" || c == "gpg-agent" || c == "tmux" ||
+    prog(p) == "rex" || index(ar[p], "/harness/src/serve/") > 0
 }
 function iseditor(c) {
   return c == "vim" || c == "nvim" || c == "nano" || c == "less" || c == "man" ||
@@ -56,8 +77,8 @@ END {
     if (usr[pid] != user) continue
     c = cm[pid]; v = "KILL"; why = "not an agent"
     if (pid in sa) { v = "KEEP"; why = "self" }
-    else if (isagent(c)) { v = "KEEP"; why = "agent" }
-    else if (isinfra(c)) { v = "KEEP"; why = "infra" }
+    else if (isagent(pid)) { v = "KEEP"; why = "agent" }
+    else if (isinfra(pid)) { v = "KEEP"; why = "infra" }
     else if (up(pid, "/.vscode-server/")) { v = "KEEP"; why = "vscode" }
     else if (up(pid, "ob sync") || up(pid, "obsidian-headless")) { v = "KEEP"; why = "obsidian" }
     else if (iseditor(c)) { v = "KEEP"; why = "editor" }
@@ -71,7 +92,7 @@ END {
       for (g = 0; (q in par) && g < 4096; g++) {
         if (isshell(cm[q])) sh = 1
         if (!(par[q] in cm)) break
-        if (isagent(cm[par[q]])) { found = 1; break }
+        if (isagent(par[q])) { found = 1; break }
         q = par[q]
       }
       if (found) {
@@ -146,8 +167,9 @@ FILENAME == f1 { a[$1] = $2; next }
 FILENAME == f2 { b[$1] = $2; next }
 {
   el = e1 - e0; if (el <= 0) el = 1
-  if (($1 in a) && ($1 in b)) printf "%s %.1f\n", $1, (b[$1] - a[$1]) / hz / el * 100
-  else printf "%s -\n", $1
+  # plan lines are "KILL pid comm why": the pid is $2
+  if (($2 in a) && ($2 in b)) printf "%s %.1f\n", $2, (b[$2] - a[$2]) / hz / el * 100
+  else printf "%s -\n", $2
 }' "$t1" "$t2" "$1"
   rm -f "$t1" "$t2"
 }
