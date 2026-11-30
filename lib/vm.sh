@@ -322,6 +322,17 @@ den_vm_up() {
   fi
   den_vm_up_agent
   s=$(den_vm_status "$vm") || s=""
+  # The login agent starts a stopped VM by itself, about 10s after it loads.
+  # A second `limactl start` in that window replaces the first one's host
+  # agent files and the first dies (2026-11-30). Give the agent time first.
+  if [ -n "$s" ] && [ "$s" != Running ]; then
+    ui_step "waiting for the login agent to start $vm"
+    for _ in $(seq 1 23); do
+      sleep 2
+      s=$(den_vm_status "$vm") || s=""
+      [ "$s" = Running ] && break
+    done
+  fi
   if [ "$s" = Running ]; then
     ui_ok "$vm is Running"
     return 0
