@@ -293,6 +293,7 @@ den_cmd_vm() {
     resources) den_vm_resources && den_vm_resources_line ;;
     up) den_vm_up "$@" ;;
     down) den_vm_down "$@" ;;
+    restart) den_vm_restart "$@" ;;
     shell) den_vm_shell "$@" ;;
     status) den_vm_show "$@" ;;
     logs) den_vm_logs "$@" ;;
@@ -301,7 +302,7 @@ den_cmd_vm() {
     backup) den_vm_backup "$@" ;;
     restore) den_vm_restore "$@" ;;
     pair) den_vm_pair "$@" ;;
-    *) den_die "usage: den vm resources|up|down|shell|status|logs|rebuild|obsidian-sync|backup|restore|pair" ;;
+    *) den_die "usage: den vm resources|up|down|restart|shell|status|logs|rebuild|obsidian-sync|backup|restore|pair" ;;
   esac
 }
 
@@ -412,6 +413,16 @@ den_vm_down() {
     '') ui_info "$vm does not exist" ;;
     *) ui_info "$vm is already $s" ;;
   esac
+}
+
+# down, then up: down uses the safe stop path, up turns the login agent and
+# autostart back on. If down fails to stop the VM, up still runs and reports.
+den_vm_restart() {
+  if [ $# -gt 0 ]; then
+    den_die "den vm restart takes no arguments"
+  fi
+  den_vm_down
+  den_vm_up
 }
 
 den_vm_shell() {
