@@ -311,6 +311,11 @@ The VM is the dev box: it gets every key in `den.json`, its own `gh` login
   (linger is on); guest-heal restarts it. `OBSIDIAN_VAULT=~/Developer/obsidian` in the VM.
   Remote vault name and an E2EE password, if the vault uses one, come from
   `den.json` (`obsidian.vault`) or the wizard. An E2EE vault password is asked in preflight, never stored.
+- **Claude Remote Control**: the user unit `claude-rc.service` runs
+  `claude remote-control` in `~/Developer` (same-dir spawn). guest-provision
+  step 9 sets it up. It needs two one-time human answers in the VM: the Remote
+  Control consent and the `~/Developer` trust. den never writes them. A terminal
+  `claude rc` in `~/Developer` blocks the service. guest-heal starts it once that stops.
 - **Scribe stays on the Mac** (HiDock over USB, Voice Memos, Hex on the Apple
   GPU). It writes notes into the Mac vault; Obsidian Sync carries them to the
   VM. HiDock in the VM waits for macOS 27 USB passthrough in Lima's vz driver.

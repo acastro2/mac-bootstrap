@@ -261,3 +261,70 @@ else
     say "rex guard: apparmor_parser could not load $aa_dst"
   fi
 fi
+
+# ── 9. Claude Code Remote Control ─────────────────────────────────────
+# claude-rc.service keeps `claude remote-control` running in ~/Developer. It
+# needs two one-time human answers (Remote Control consent, folder trust).
+# den never writes either flag: they are the user's consent.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ ! -x "$HOME/.local/bin/claude" ]; then
+  say "claude-rc: Claude Code is not installed; not set up"
+elif ! command -v jq >/dev/null 2>&1; then
+  say "claude-rc: no jq; not set up"
+elif ! jq -e '.remoteDialogSeen == true' "$HOME/.claude.json" >/dev/null 2>&1; then
+  say "claude-rc: Remote Control was never enabled here; in den vm shell run: cd ~/Developer && claude remote-control, answer y, stop it with Ctrl+C, then den up --only=vm"
+elif ! jq -e --arg d "$HOME/Developer" '.projects[$d].hasTrustDialogAccepted == true' "$HOME/.claude.json" >/dev/null 2>&1; then
+  say "claude-rc: ~/Developer is not trusted; in den vm shell run: cd ~/Developer && claude, accept the trust prompt, then den up --only=vm"
+else
+  rc_zsh=$(command -v zsh 2>/dev/null || true)
+  rc_zsh=${rc_zsh:-/home/linuxbrew/.linuxbrew/bin/zsh}
+  rc_unit="$HOME/.config/systemd/user/claude-rc.service"
+  rc_tmp=$(mktemp) || rc_tmp=""
+  rc_changed=0
+  if [ -n "$rc_tmp" ]; then
+    # systemd's user PATH is bare and remote sessions inherit it, so set it.
+    # Shims, not pinned install dirs, so a mise upgrade does not break it.
+    cat >"$rc_tmp" <<UNIT
+[Unit]
+Description=Claude Code Remote Control in ~/Developer
+After=network-online.target
+
+[Service]
+WorkingDirectory=$HOME/Developer
+Environment=PATH=$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.opencode/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/usr/local/bin:/usr/bin:/bin
+Environment=SHELL=$rc_zsh
+ExecStart=$HOME/.local/bin/claude remote-control
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+UNIT
+    if ! cmp -s "$rc_tmp" "$rc_unit"; then
+      if mkdir -p "$HOME/.config/systemd/user" && install -m 0644 "$rc_tmp" "$rc_unit"; then
+        rc_changed=1
+      else
+        say "claude-rc: could not write $rc_unit"
+      fi
+    fi
+    rm -f "$rc_tmp"
+  else
+    say "claude-rc: could not create a temp file; not set up"
+  fi
+  if [ -f "$rc_unit" ]; then
+    if [ "$rc_changed" = 1 ]; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || say "claude-rc: daemon-reload failed"
+    fi
+    systemctl --user enable claude-rc.service >/dev/null 2>&1 || say "could not enable claude-rc.service"
+    if systemctl --user is-active --quiet claude-rc.service; then
+      if [ "$rc_changed" = 1 ]; then
+        systemctl --user restart claude-rc.service >/dev/null 2>&1 || say "claude-rc.service did not restart"
+        say "claude-rc: unit changed; restarted (open remote sessions dropped)"
+      fi
+    elif pgrep -u "$USER_NAME" -f '(^|/)claude (rc|remote-control)( |$)' >/dev/null 2>&1; then
+      say "claude-rc: a terminal claude rc already serves ~/Developer; stop it with Ctrl+C and guest-heal starts the service within 5 minutes"
+    else
+      systemctl --user start claude-rc.service >/dev/null 2>&1 || say "claude-rc.service did not start"
+    fi
+  fi
+fi

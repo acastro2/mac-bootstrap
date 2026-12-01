@@ -149,6 +149,10 @@ so a healthy Mac stays quiet.
    `Restart=on-failure`). No vault name: only this step is skipped, with the
    reason. Without the empty `--configs`, the VM would push plugins (code) to
    the Mac.
+   Also sets up `claude-rc.service`, which runs `claude remote-control` in
+   `~/Developer`. It waits for two one-time answers in the VM (Remote Control
+   consent, `~/Developer` trust); den never writes them. A terminal `claude rc`
+   in `~/Developer` blocks it until that stops.
 6. Installs the Rex server when the guest's `rex.socket` user unit is not active,
    installs the VS Code Remote-SSH extension when missing, runs one heal
    pass, and installs/loads the vm-up login agent.
@@ -198,7 +202,7 @@ On a new Mac:
 | Mac browse relay | 60 s | `browse serve` when 127.0.0.1:19988 does not answer; PID tracked, one try a minute |
 | Tunnel VM → relay | 60 s | Probes the relay **inside** the guest; if the Mac answers and the guest does not, exits so launchd rebuilds the tunnel |
 | API keys, relay token | 5 min | Copied in (mode 600) when the sha256 changed |
-| browse link, docker, rex, obsidian-sync | 5 min | `vm/guest-heal.sh`, piped into the guest |
+| browse link, docker, rex, obsidian-sync, claude-rc | 5 min | `vm/guest-heal.sh`, piped into the guest |
 | `code` in the VM | instant | Opens VS Code on the Mac over Remote-SSH |
 
 Every `limactl shell` and `copy` is bounded with a timeout. State (backoff

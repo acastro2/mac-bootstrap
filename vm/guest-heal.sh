@@ -72,6 +72,13 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user is-active --quiet obsidian-sync.service ||
       systemctl --user start obsidian-sync.service >/dev/null 2>&1 || say "obsidian-sync.service did not start"
   fi
+  # Same for Remote Control: only once step 9 wrote the unit. A terminal
+  # `claude rc` in ~/Developer holds the folder, so wait for it to stop.
+  if [ -f "$HOME/.config/systemd/user/claude-rc.service" ]; then
+    systemctl --user is-active --quiet claude-rc.service ||
+      pgrep -u "$(id -un)" -f '(^|/)claude (rc|remote-control)( |$)' >/dev/null 2>&1 ||
+      systemctl --user start claude-rc.service >/dev/null 2>&1 || say "claude-rc.service did not start"
+  fi
 fi
 
 # 3. browse CLI: link the native binary of the current mise node. A node
