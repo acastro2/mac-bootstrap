@@ -894,6 +894,16 @@ docker info >/dev/null 2>&1 && echo docker=ok || echo docker=down
 docker compose version >/dev/null 2>&1 && echo compose=ok || echo compose=down
 rex server status >/dev/null 2>&1 && echo rex=ok || echo rex=down
 systemctl --user is-active --quiet obsidian-sync.service && echo obsidian=ok || echo obsidian=down
+j=$(command -v jq 2>/dev/null || true)
+if [ -z "$j" ] && [ -x /home/linuxbrew/.linuxbrew/bin/jq ]; then j=/home/linuxbrew/.linuxbrew/bin/jq; fi
+cj="$HOME/.claude.json"
+if [ ! -x "$HOME/.local/bin/claude" ]; then echo rc=noclaude
+elif systemctl --user is-active --quiet claude-rc.service; then echo rc=ok
+elif [ -z "$j" ]; then echo rc=nojq
+elif ! "$j" -e '.remoteDialogSeen == true' "$cj" >/dev/null 2>&1; then echo rc=noconsent
+elif ! "$j" -e --arg d "$HOME/Developer" '.projects[$d].hasTrustDialogAccepted == true' "$cj" >/dev/null 2>&1; then echo rc=notrusted
+elif pgrep -u "$(id -un)" -f '(^|/)claude (rc|remote-control)( |$)' >/dev/null 2>&1; then echo rc=terminal
+else echo rc=down; fi
 c="$HOME/.local/bin/claude"; [ -x "$c" ] || c=$(command -v claude 2>/dev/null || true)
 if [ -z "$c" ]; then echo mcp=noclaude
 elif "$c" mcp get superlogical >/dev/null 2>&1; then echo mcp=ok; else echo mcp=missing; fi
@@ -920,6 +930,27 @@ PROBE
       rex=*) printf 'vm: rex server down (fix: den up --only=vm)\n' ;;
       obsidian=ok) printf 'vm: obsidian-sync OK\n' ;;
       obsidian=*) printf 'vm: obsidian-sync inactive (fix: limactl shell %s -- systemctl --user start obsidian-sync)\n' "$vm" ;;
+      rc=ok) printf 'vm: claude-rc OK\n' ;;
+      rc=noclaude) ;; # the mcp line already reports missing Claude
+      rc=nojq) printf 'vm: claude-rc not checked (no jq in the guest; fix: den up --only=vm)\n' ;;
+      rc=noconsent | rc=notrusted)
+        if [ "$line" = rc=noconsent ]; then
+          printf 'vm: claude-rc off: Remote Control consent missing in the guest (fix: den fix)\n'
+        else
+          printf 'vm: claude-rc off: ~/Developer not trusted in the guest (fix: den fix)\n'
+        fi
+        if den_toggle_on DEN_VM; then
+          den_fix_wants vm
+        fi
+        ;;
+      # Report only: den never stops a terminal claude rc.
+      rc=terminal) printf 'vm: claude-rc waits: a terminal claude rc holds ~/Developer (fix: stop it with Ctrl+C; guest-heal starts the service within 5 minutes)\n' ;;
+      rc=*)
+        printf 'vm: claude-rc inactive (fix: den fix)\n'
+        if den_toggle_on DEN_VM; then
+          den_fix_wants vm
+        fi
+        ;;
       mcp=ok) printf 'vm: superlogical MCP OK\n' ;;
       # den fix cannot help here: vm-mcp would only skip. Point at the vm phase.
       mcp=noclaude) printf 'vm: Claude Code missing in the guest (fix: den up --only=vm)\n' ;;
@@ -965,6 +996,18 @@ PROBE
 # lives in Homebrew). Prefix every guest command that needs them with this.
 # shellcheck disable=SC2016  # expanded in the guest.
 DEN_GUEST_ENV='eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv 2>/dev/null)" 2>/dev/null; export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:$PATH"; '
+
+# Prints "<consent> <trust>" (yes|no each) for Claude Remote Control in the
+# guest, or nothing when claude, jq or ~/.claude.json is missing.
+den_vm_rc_flags() {
+  den_vm_to 20 limactl shell "$AGENT_VM" -- bash -c "${DEN_GUEST_ENV}bash -s" 2>/dev/null <<'RCPROBE'
+f="$HOME/.claude.json"
+[ -x "$HOME/.local/bin/claude" ] && command -v jq >/dev/null 2>&1 && [ -f "$f" ] || exit 0
+jq -e '.remoteDialogSeen == true' "$f" >/dev/null 2>&1 && a=yes || a=no
+jq -e --arg d "$HOME/Developer" '.projects[$d].hasTrustDialogAccepted == true' "$f" >/dev/null 2>&1 && b=yes || b=no
+echo "$a $b"
+RCPROBE
+}
 
 den_preflight_hook_vm() {
   local idx=""
@@ -1040,5 +1083,33 @@ den_preflight_hook_vm() {
         ui_warn "vm: ob sync-setup did not finish; run it later with: den vm shell, then ob sync-setup"
     fi
   fi
+  # Remote Control consent and ~/Developer trust are the user's answers: ask
+  # once, write both flags only on yes. Never stops any process.
+  local rcf=""
+  rcf=$(den_vm_rc_flags) || rcf=""
+  case $rcf in
+    *no*)
+      ui_info "vm: Claude Remote Control is off in $AGENT_VM (consent or ~/Developer trust missing)"
+      if ui_confirm "Turn on Claude Remote Control in $AGENT_VM? claude.ai and the Claude app can then run Claude in ~/Developer there."; then
+        den_vm_to 30 limactl shell "$AGENT_VM" -- bash -c "${DEN_GUEST_ENV}bash -s" >/dev/null 2>&1 <<'RCSET' || true
+f="$HOME/.claude.json"
+t=$(mktemp "$f.den.XXXXXX") || exit 1
+if jq --arg d "$HOME/Developer" '.remoteDialogSeen = true | .projects[$d].hasTrustDialogAccepted = true' "$f" >"$t" && chmod 600 "$t" && mv "$t" "$f"; then
+  exit 0
+fi
+rm -f "$t"
+exit 1
+RCSET
+        sleep 3
+        if [ "$(den_vm_rc_flags)" = "yes yes" ]; then
+          ui_info "vm: Remote Control consent and ~/Developer trust set in $AGENT_VM"
+        else
+          ui_warn "vm: the flags did not stick in $AGENT_VM; run den fix again"
+        fi
+      else
+        ui_info "vm: claude-rc stays off; run den fix to be asked again"
+      fi
+      ;;
+  esac
   return 0
 }

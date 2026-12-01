@@ -265,16 +265,17 @@ fi
 # ── 9. Claude Code Remote Control ─────────────────────────────────────
 # claude-rc.service keeps `claude remote-control` running in ~/Developer. It
 # needs two one-time human answers (Remote Control consent, folder trust).
-# den never writes either flag: they are the user's consent.
+# den writes the two flags only after the user says yes in den's preflight
+# (den up / den fix), never on its own.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [ ! -x "$HOME/.local/bin/claude" ]; then
   say "claude-rc: Claude Code is not installed; not set up"
 elif ! command -v jq >/dev/null 2>&1; then
   say "claude-rc: no jq; not set up"
 elif ! jq -e '.remoteDialogSeen == true' "$HOME/.claude.json" >/dev/null 2>&1; then
-  say "claude-rc: Remote Control was never enabled here; in den vm shell run: cd ~/Developer && claude remote-control, answer y, stop it with Ctrl+C, then den up --only=vm"
+  say "claude-rc: Remote Control consent is missing here; on the Mac run: den fix (it asks once)"
 elif ! jq -e --arg d "$HOME/Developer" '.projects[$d].hasTrustDialogAccepted == true' "$HOME/.claude.json" >/dev/null 2>&1; then
-  say "claude-rc: ~/Developer is not trusted; in den vm shell run: cd ~/Developer && claude, accept the trust prompt, then den up --only=vm"
+  say "claude-rc: ~/Developer is not trusted here; on the Mac run: den fix (it asks once)"
 else
   rc_zsh=$(command -v zsh 2>/dev/null || true)
   rc_zsh=${rc_zsh:-/home/linuxbrew/.linuxbrew/bin/zsh}

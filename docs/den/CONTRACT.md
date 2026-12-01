@@ -314,8 +314,10 @@ The VM is the dev box: it gets every key in `den.json`, its own `gh` login
 - **Claude Remote Control**: the user unit `claude-rc.service` runs
   `claude remote-control` in `~/Developer` (same-dir spawn). guest-provision
   step 9 sets it up. It needs two one-time human answers in the VM: the Remote
-  Control consent and the `~/Developer` trust. den never writes them. A terminal
-  `claude rc` in `~/Developer` blocks the service. guest-heal starts it once that stops.
+  Control consent and the `~/Developer` trust. den asks once in preflight
+  (den up, den fix) and writes both flags only on yes. den doctor reports
+  claude-rc. A terminal `claude rc` in `~/Developer` blocks the service; it is
+  reported, never stopped. guest-heal starts the service once that stops.
 - **Scribe stays on the Mac** (HiDock over USB, Voice Memos, Hex on the Apple
   GPU). It writes notes into the Mac vault; Obsidian Sync carries them to the
   VM. HiDock in the VM waits for macOS 27 USB passthrough in Lima's vz driver.

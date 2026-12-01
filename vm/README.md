@@ -151,8 +151,9 @@ so a healthy Mac stays quiet.
    the Mac.
    Also sets up `claude-rc.service`, which runs `claude remote-control` in
    `~/Developer`. It waits for two one-time answers in the VM (Remote Control
-   consent, `~/Developer` trust); den never writes them. A terminal `claude rc`
-   in `~/Developer` blocks it until that stops.
+   consent, `~/Developer` trust); den asks once in preflight (den up, den fix) and
+   writes both only on yes. A terminal `claude rc` in `~/Developer` blocks it
+   until that stops; den doctor reports it, den never stops it.
 6. Installs the Rex server when the guest's `rex.socket` user unit is not active,
    installs the VS Code Remote-SSH extension when missing, runs one heal
    pass, and installs/loads the vm-up login agent.
