@@ -141,6 +141,9 @@ so a healthy Mac stays quiet.
    `linux-modules-extra` for the running kernel because the cloud image kernel lacks
    the zram module, and the `linux-image-generic` meta so each kernel upgrade
    brings its `-extra` (the image's `linux-image-virtual` meta does not).
+   It also installs `/etc/rsyslog.d/30-den-rex.conf`, which drops Rex server
+   `INFO` lines from syslog (about 1,200 a minute; they filled 4.4 GB in a
+   week). The journal keeps them; `WARN` and `ERROR` still reach syslog.
 5. Installs Obsidian Headless with the guest's mise node, always. Sync is set
    up only once a vault name is known (`obsidian.vault` in the bundle or
    `OBSIDIAN_SYNC_VAULT`): `ob sync-setup`, then

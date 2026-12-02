@@ -329,3 +329,24 @@ UNIT
     fi
   fi
 fi
+
+# ── 10. Keep Rex INFO lines out of syslog ─────────────────────────────
+# The Rex server logs an INFO line per control request: 98% of syslog, 4.4 GB
+# in a week. Drop them before 50-default.conf writes syslog. WARN and ERROR
+# still land there, and the journal (size-capped) keeps every line.
+rs_dst=/etc/rsyslog.d/30-den-rex.conf
+if command -v rsyslogd >/dev/null 2>&1; then
+  rs_tmp=$(mktemp) && cat >"$rs_tmp" <<'RSYSLOG'
+# den: drop Rex server INFO lines from syslog (see vm/guest-provision.sh)
+if $programname == 'rex' and $msg contains ' INFO ' then stop
+RSYSLOG
+  if [ -n "${rs_tmp:-}" ] && ! sudo cmp -s "$rs_tmp" "$rs_dst"; then
+    if sudo install -m 0644 -o root -g root "$rs_tmp" "$rs_dst" && sudo rsyslogd -N1 >/dev/null 2>&1; then
+      sudo systemctl restart rsyslog || say "rsyslog: restart failed"
+    else
+      sudo rm -f "$rs_dst"
+      say "rsyslog: rex filter failed the config check; not installed"
+    fi
+  fi
+  rm -f "${rs_tmp:-}"
+fi
