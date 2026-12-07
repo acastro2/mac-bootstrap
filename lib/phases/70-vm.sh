@@ -97,7 +97,7 @@ vm_restart_if_requested() {
 
 # Create, resize or start. Never shrink; never stop a Running VM to resize it.
 vm_create_or_resize() {
-  local vm=$1 state status have_cpus have_mem have_disk need=0 disk_gib
+  local vm=$1 state status have_cpus have_mem have_disk need=0 disk_gib disk_short=0
   state=$(den_vm_json "$vm") || state=""
   if [ -z "$state" ]; then
     ui_step "creating $vm: ${VM_CPUS:-8} CPUs, ${VM_MEM_GB:-16} GiB RAM, ${VM_DISK_GB:-40} GiB disk"
@@ -129,7 +129,15 @@ vm_create_or_resize() {
   fi
   if [ "$have_disk" -lt $((${VM_DISK_GB:-40} * 1073741824)) ]; then
     disk_gib=$((have_disk / 1073741824))
-    ui_warn "$vm disk is ${disk_gib} GiB, below the ${VM_DISK_GB:-40} GiB target; disks never shrink, so it stays"
+    if [ "$status" = Running ]; then
+      disk_short=1
+      ui_warn "$vm disk is ${disk_gib} GiB, below the ${VM_DISK_GB:-40} GiB target; run: den vm down && den up --only=vm"
+    else
+      ui_step "growing $vm disk from ${disk_gib} GiB to ${VM_DISK_GB:-40} GiB"
+      if ! den_vm_to 120 limactl edit "$vm" --disk="${VM_DISK_GB:-40}" --tty=false; then
+        den_fail "could not grow $vm" "den up --only=vm"
+      fi
+    fi
   fi
 
   # Escape path U1 (docs/den/JAILBREAK.md): an instance made before the
@@ -179,7 +187,11 @@ vm_create_or_resize() {
       ui_warn "could not start $vm; run: limactl start $vm"
     fi
   else
-    ui_info "$vm is Running and sized as this Mac allows"
+    if [ "$disk_short" = 1 ]; then
+      ui_info "$vm is Running; its disk stays ${disk_gib} GiB until the next den vm down && den up --only=vm"
+    else
+      ui_info "$vm is Running and sized as this Mac allows"
+    fi
   fi
 }
 

@@ -122,9 +122,10 @@ so a healthy Mac stays quiet.
 
 1. Sizes the VM from the Mac: every core, the larger of half the RAM and RAM − 12 GiB
    (macOS keeps at least 8 GiB; the VM never gives touched RAM back until it restarts),
-   half the free disk, at least 40 GiB and at most 200 GiB. Creates it, or resizes a **stopped**
-   VM that is too small; a running VM is left alone with the fix command. A
-   disk below target is reported, never shrunk.
+   and the disk: half the free disk, at least 40 GiB and at most 200 GiB, or
+   `VM_DISK_GB` from `config.env` when it is set. Creates it, or resizes a **stopped**
+   VM that is too small; a running VM is left alone with the fix command. A stopped
+   VM's disk below target is grown to it; a disk is never shrunk.
 2. Registers it for autostart and puts the Lima ssh include first in
    `~/.ssh/config` (backup kept).
 3. Copies `~/.config/zsh/.api-keys.zsh` (every key) and the browse relay
