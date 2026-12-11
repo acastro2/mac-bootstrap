@@ -1,13 +1,16 @@
 #!/bin/bash
 # burn: free the agent VM fast. Run it INSIDE the guest when it is starved.
 # Kills every process of this user that is not an agent, an agent's MCP server
-# or infrastructure, then stops all Docker containers. No prompt.
-#   burn            list, kill, stop containers, clean old agent disk files, show uptime and free
-#   burn -n         list only + dry disk report; kill nothing, stop nothing, delete nothing
-#   burn --disk     clean old agent disk files only (live); no kill, no containers
+# or infrastructure, closes idle agent TUIs (SIGTERM only), stops all Docker
+# containers, and cleans disk (old agent files, Docker build cache/unused
+# images, user journal). No prompt.
+#   burn            list, kill, close idle agents, stop containers, clean disk, show uptime and free
+#   burn -n         dry run: list kill set, idle agent report, and dry disk report; touch nothing
+#   burn --disk     clean disk only (live: agent files, Docker cache/images, user journal); no kill, no containers
 #   burn --disk -n  dry disk report only; delete nothing
 #   burn --plan     pure classifier: a TAB process table on stdin
 #                   (pid, ppid, user, comm, args) -> KILL/KEEP lines. For tests.
+# Env knobs: BURN_DAYS (default 7), BURN_IDLE_HOURS (default 24), BURN_TTY_IDLE_MIN (default 60).
 # The rules live in one awk program, so live mode and --plan cannot drift.
 set -u
 
@@ -458,36 +461,123 @@ clean_age_root() { # clean_age_root DRY UID DAYS ROOT [PATH_GLOB]
   fi
 
   # Snapshot old dirs before unlinking files: unlinking bumps parent mtime to now.
-  local -a old_dirs=()
-  local d
+  local dirs_file="" list_file=""
   if [ "$dry" = 0 ]; then
-    while IFS= read -r -d '' d; do
-      [ -n "$d" ] && old_dirs+=("$d")
-    done < <(find "$root" -depth -mindepth 1 -xdev -type d -user "$uid" "${dir_extra[@]}" -mtime "+$days" -print0 2>/dev/null)
+    dirs_file=$(mktemp)
+    list_file=$(mktemp)
+    find "$root" -depth -mindepth 1 -xdev -type d -user "$uid" "${dir_extra[@]}" -mtime "+$days" -print0 2>/dev/null >"$dirs_file"
   fi
 
-  local count=0 bytes=0 size path
-  while IFS= read -r -d '' size && IFS= read -r -d '' path; do
-    [ -n "$path" ] || continue
-    [ -n "${open_fds[$path]:-}" ] && continue
-    if [ "$dry" = 1 ]; then
+  local count=0 bytes=0
+  if command -v gawk >/dev/null 2>&1; then
+    read -r count bytes < <(
+      find "$root" -xdev -type f -user "$uid" "${extra[@]}" -mtime "+$days" -printf '%s\0%p\0' 2>/dev/null |
+        gawk -v f1="$open_fds_file" -v dry="$dry" -v out="$list_file" '
+          BEGIN { RS = "\0"; c = 0; b = 0 }
+          FILENAME == f1 { if ($0 != "") open_fd[$0] = 1; next }
+          {
+            sz = $0
+            if ((getline path) <= 0) exit
+            if (path == "" || (path in open_fd)) next
+            c++; b += sz
+            if (!dry) printf "%s%c", path, 0 > out
+          }
+          END {
+            if (!dry && c > 0) close(out)
+            printf "%d %d\n", c, b
+          }
+        ' "$open_fds_file" -
+    )
+  else
+    local size path
+    while IFS= read -r -d '' size && IFS= read -r -d '' path; do
+      [ -n "$path" ] || continue
+      [ -n "${open_fds[$path]:-}" ] && continue
       count=$((count + 1))
       bytes=$((bytes + size))
-    elif rm -f -- "$path" 2>/dev/null; then
-      count=$((count + 1))
-      bytes=$((bytes + size))
-    fi
-  done < <(find "$root" -xdev -type f -user "$uid" "${extra[@]}" -mtime "+$days" -printf '%s\0%p\0' 2>/dev/null)
+      [ "$dry" = 0 ] && printf '%s\0' "$path" >>"$list_file"
+    done < <(find "$root" -xdev -type f -user "$uid" "${extra[@]}" -mtime "+$days" -printf '%s\0%p\0' 2>/dev/null)
+  fi
 
-  if [ "$dry" = 0 ] && [ "${#old_dirs[@]}" -gt 0 ]; then
-    for d in "${old_dirs[@]}"; do
-      rmdir -- "$d" 2>/dev/null || true
-    done
+  if [ "$dry" = 0 ]; then
+    if [ "$count" -gt 0 ] && [ -s "$list_file" ]; then
+      xargs -0 -r rm -f -- <"$list_file" 2>/dev/null || true
+    fi
+    if [ -s "$dirs_file" ]; then
+      xargs -0 -r rmdir -- <"$dirs_file" 2>/dev/null || true
+    fi
+    rm -f "$list_file" "$dirs_file"
   fi
 
   if [ "$count" -gt 0 ]; then
     say "disk $root: $count file(s), $((bytes / 1048576)) MiB"
     disk_total_bytes=$((disk_total_bytes + bytes))
+  fi
+  return 0
+}
+
+clean_docker() { # clean_docker DRY
+  local dry=$1
+  if ! command -v docker >/dev/null 2>&1; then
+    say "disk docker: docker is not installed; skipping"
+    return 0
+  fi
+  if [ "$dry" = 1 ]; then
+    local df_out lines
+    if ! df_out=$(docker system df 2>/dev/null); then
+      say "disk docker: docker does not answer; skipping"
+      return 0
+    fi
+    lines=$(printf '%s\n' "$df_out" | awk '
+      $1 == "Images" && NF >= 5 {
+        r = $5; for (i = 6; i <= NF; i++) r = r " " $i
+        printf "burn: disk docker: Images %s reclaimable\n", r
+      }
+      $1 == "Build" && $2 == "Cache" && NF >= 6 {
+        r = $6; for (i = 7; i <= NF; i++) r = r " " $i
+        printf "burn: disk docker: Build Cache %s reclaimable\n", r
+      }
+    ')
+    if [ -n "$lines" ]; then
+      printf '%s\n' "$lines"
+    else
+      say "disk docker: 0B reclaimable"
+    fi
+    return 0
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    say "disk docker: docker does not answer; skipping"
+    return 0
+  fi
+  local b_out i_out err=0
+  b_out=$(docker builder prune -a -f 2>/dev/null) || err=1
+  i_out=$(docker image prune -a -f 2>/dev/null) || err=1
+  say "disk docker: pruned build cache and unused images"
+  printf '%s\n%s\n' "$b_out" "$i_out" | awk '/Total reclaimed space/ { printf "burn: disk docker: %s\n", $0 }'
+  [ "$err" = 1 ] && say "disk docker: prune reported an error"
+  return 0
+}
+
+clean_journal() { # clean_journal DRY DAYS
+  local dry=$1 days=$2
+  if ! command -v journalctl >/dev/null 2>&1; then
+    say "disk journal: journalctl is not installed; skipping"
+    return 0
+  fi
+  if [ "$dry" = 1 ]; then
+    local out
+    if out=$(journalctl --user --disk-usage 2>/dev/null) && [ -n "$out" ]; then
+      say "disk journal: $out"
+    else
+      say "disk journal: unable to read user journal usage"
+    fi
+    return 0
+  fi
+  if journalctl --user --quiet --vacuum-time="${days}d" >/dev/null 2>&1; then
+    say "disk journal: vacuumed user journal older than ${days}d"
+  else
+    say "disk journal: unable to vacuum user journal"
   fi
   return 0
 }
@@ -505,11 +595,14 @@ clean_disk() { # clean_disk dry|live
   tmp=${tmp%/}
 
   # Build the open-file set once before deleting so we never unlink an active fd.
+  local open_fds_file
+  open_fds_file=$(mktemp)
+  printf '%s\0' /proc/[0-9]*/fd/* | xargs -0 -r readlink -z 2>/dev/null >"$open_fds_file"
   local -A open_fds=()
   local p
   while IFS= read -r -d '' p; do
     [ -n "$p" ] && open_fds["$p"]=1
-  done < <(printf '%s\0' /proc/[0-9]*/fd/* | xargs -0 -r readlink -z 2>/dev/null)
+  done <"$open_fds_file"
 
   local disk_total_bytes=0
   clean_claude_versions "$dry" "$uid" "$home"
@@ -522,6 +615,7 @@ clean_disk() { # clean_disk dry|live
   clean_age_root "$dry" "$uid" "$days" "$home/.claude/paste-cache"
   clean_age_root "$dry" "$uid" "$days" "$tmp/claude-$uid"
   clean_age_root "$dry" "$uid" "$days" "$tmp/opencode"
+  rm -f "$open_fds_file"
 
   local total_mib=$((disk_total_bytes / 1048576))
   if [ "$dry" = 1 ]; then
@@ -529,6 +623,232 @@ clean_disk() { # clean_disk dry|live
   else
     say "disk: freed $total_mib MiB"
   fi
+  clean_docker "$dry"
+  clean_journal "$dry" "$days"
+  return 0
+}
+
+# find_idle_agents UPS_FILE SELF IDLE_HOURS: emit TAB rows for old claude/opencode
+# TUI sessions of this user (excluding opencode serve, --print/-p, burn's ancestors,
+# and burn's own tty).
+find_idle_agents() { # find_idle_agents UPS_FILE SELF IDLE_HOURS
+  awk -v self="$2" -v min_sec="$(($3 * 3600))" '
+{
+  line = $0
+  sub(/^ +/, "", line); pid = line; sub(/ .*/, "", pid); sub(/^[^ ]+ +/, "", line)
+  ppid = line; sub(/ .*/, "", ppid); sub(/^[^ ]+ +/, "", line)
+  r = line; sub(/ .*/, "", r); sub(/^[^ ]+ +/, "", line)
+  ets = line; sub(/ .*/, "", ets); sub(/^[^ ]+ +/, "", line)
+  et = line; sub(/ .*/, "", et); sub(/^[^ ]+ +/, "", line)
+  tt = line; sub(/ .*/, "", tt); sub(/^[^ ]+ +/, "", line)
+  c = substr(line, 1, 16); sub(/ +$/, "", c)
+  a = substr(line, 18)
+  par[pid] = ppid; rss[pid] = r; etimes[pid] = ets; etime[pid] = et
+  tty[pid] = tt; cm[pid] = c; ar[pid] = a; order[++n] = pid
+}
+function isshell(c) { return c == "zsh" || c == "bash" || c == "sh" || c == "fish" || c == "dash" }
+function base(s) { sub(/ .*/, "", s); sub(/.*\//, "", s); return s }
+function prog_a(a,   b, t) {
+  gsub(/\t/, " ", a); sub(/^ +/, "", a)
+  b = base(a)
+  if (b == "node" || b == "bun" || b == "deno") {
+    t = a; sub(/^[^ ]+ +/, "", t)
+    while (t ~ /^-/) sub(/^[^ ]+ */, "", t)
+    b = base(t)
+  }
+  return b
+}
+function isag(p,   c, a, b, a0, a1) {
+  c = cm[p]; a = ar[p]; b = prog_a(a)
+  a0 = base(a); a1 = a; sub(/^[^ ]+ +/, "", a1); a1 = base(a1)
+  return c == "claude" || c == "opencode" || c ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ ||
+    b == "claude" || b == "opencode" || a0 == "claude" || a0 == "opencode" ||
+    a1 == "claude" || a1 == "opencode" || index(a, "/claude/versions/") > 0
+}
+END {
+  p = self
+  while (p != "" && !(p in sa)) { sa[p] = 1; if (!(p in par)) break; p = par[p] }
+  self_tty = (self in tty) ? tty[self] : "?"
+  for (k = 1; k <= n; k++) {
+    q = order[k]
+    if (!isshell(cm[q])) continue
+    r = par[q]
+    for (g = 0; r != "" && (r in par) && g < 4096; g++) {
+      has_sh[r] = 1
+      r = par[r]
+    }
+  }
+  for (k = 1; k <= n; k++) {
+    p = order[k]
+    if (tty[p] == "?" || tty[p] == "") continue
+    if (p in sa) continue
+    if (self_tty != "?" && self_tty != "" && tty[p] == self_tty) continue
+    if (etimes[p] + 0 < min_sec) continue
+    if (!isag(p)) continue
+    a = ar[p]; gsub(/\t/, " ", a)
+    if (a ~ /(^|[[:space:]])serve([[:space:]]|$)/) continue
+    if (a ~ /(^|[[:space:]])(--print|-p)([[:space:]=]|$)/) continue
+    a0 = base(a); a1 = a; sub(/^[^ ]+ +/, "", a1); a1 = base(a1); b = prog_a(a)
+    kind = (cm[p] == "opencode" || b == "opencode" || a0 == "opencode" || a1 == "opencode") ? "opencode" : "claude"
+    printf "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", p, rss[p], etime[p], tty[p], kind, (p in has_sh) ? 1 : 0, a
+  }
+}' "$1"
+}
+
+# eval_idle_agents CAND_FILE CPU_FILE DRY IDLE_HOURS TTY_IDLE_MIN CLOSE_OUT:
+# check tty quiet time, CPU < 1%, and no shell descendant; render table and
+# write PIDs to close into CLOSE_OUT.
+eval_idle_agents() { # eval_idle_agents CAND_FILE CPU_FILE DRY IDLE_HOURS TTY_IDLE_MIN CLOSE_OUT
+  local cand=$1 cpu_file=$2 dry=$3 idle_hours=$4 tty_idle_min=$5 close_out=$6
+  if [ ! -s "$cand" ]; then
+    say "no idle agent sessions older than ${idle_hours} h"
+    return 0
+  fi
+
+  local now enriched pid rss etime tty kind has_sh args st_out atime mtime a_age m_age q_sec q_min q_ok cwd
+  now=$(date +%s)
+  enriched=$(mktemp)
+  while IFS=$'\t' read -r pid rss etime tty kind has_sh args; do
+    [ -n "$pid" ] || continue
+    if st_out=$(stat -c '%X %Y' "/dev/$tty" 2>/dev/null); then
+      atime=${st_out%% *}
+      mtime=${st_out##* }
+      a_age=$((now - atime))
+      m_age=$((now - mtime))
+      q_sec=$((a_age < m_age ? a_age : m_age))
+      [ "$q_sec" -lt 0 ] && q_sec=0
+      q_min=$((q_sec / 60))
+      if [ "$q_sec" -ge $((tty_idle_min * 60)) ]; then q_ok=1; else q_ok=0; fi
+    else
+      q_min=-1
+      q_ok=0
+    fi
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$pid" "$rss" "$etime" "$tty" "$kind" "$has_sh" "$q_min" "$q_ok" "$cwd" "$args" >>"$enriched"
+  done <"$cand"
+
+  awk -v f1="$enriched" -v f2="$cpu_file" -v dry="$dry" \
+      -v idle_h="$idle_hours" -v tty_m="$tty_idle_min" -v out="$close_out" '
+FILENAME == f2 { cpu[$1] = $2; next }
+FILENAME == f1 {
+  nf = split($0, t, "\t")
+  p = t[1]
+  ids[++n] = p
+  rss[p] = t[2]; et[p] = t[3]; tty[p] = t[4]; kind[p] = t[5]
+  has_sh[p] = t[6] + 0; qmin[p] = t[7] + 0; qok[p] = t[8] + 0; cwd[p] = t[9]
+  a = t[10]; for (i = 11; i <= nf; i++) a = a " " t[i]
+  args[p] = a
+}
+function pad(s, w, right) { return sprintf(right ? "%" w "s" : "%-" w "s", s) }
+function wmax(k, s) { if (length(s) > W[k]) W[k] = length(s) }
+function resume_cmd(p,   a, s, c) {
+  if (kind[p] == "opencode") {
+    a = args[p]
+    if (match(a, /(^| )(-s|--session)[ =][^ ]+/)) {
+      s = substr(a, RSTART, RLENGTH)
+      sub(/^ /, "", s); sub(/^(-s|--session)[ =]/, "", s)
+      return "opencode -s " s
+    }
+    c = cwd[p]
+    if (c != "") {
+      if (index(c, " ") > 0) return "cd \x27" c "\x27 && opencode -c"
+      return "cd " c " && opencode -c"
+    }
+    return "opencode -c"
+  }
+  return "claude --resume"
+}
+END {
+  if (n == 0) {
+    printf "burn: no idle agent sessions older than %s h\n", idle_h
+    exit
+  }
+  # sort by RSS desc
+  for (i = 1; i <= n; i++) {
+    x = ids[i]; j = i - 1
+    while (j >= 1 && rss[ids[j]] + 0 < rss[x] + 0) { ids[j + 1] = ids[j]; j-- }
+    ids[j + 1] = x
+  }
+  W[1] = 3; W[2] = 7; W[3] = 3; W[4] = 3; W[5] = 4; W[6] = 7; W[7] = 6
+  nc = 0; nk = 0; ck = 0
+  for (i = 1; i <= n; i++) {
+    p = ids[i]
+    idlestr[p] = (qmin[p] < 0) ? "?" : (qmin[p] "m")
+    if (qmin[p] < 0) {
+      verd[p] = "keep: tty unreadable"; is_close[p] = 0
+    } else if (qok[p] == 0) {
+      verd[p] = "keep: tty active " qmin[p] "m ago"; is_close[p] = 0
+    } else if (!(p in cpu) || cpu[p] == "-") {
+      verd[p] = "keep: exited"; is_close[p] = 0
+    } else if (cpu[p] + 0 >= 1.0) {
+      verd[p] = sprintf("keep: busy %.1f%% cpu", cpu[p] + 0); is_close[p] = 0
+    } else if (has_sh[p] == 1) {
+      verd[p] = "keep: tool running"; is_close[p] = 0
+    } else {
+      verd[p] = (dry + 0) ? "would close" : "close"; is_close[p] = 1
+    }
+    res[p] = resume_cmd(p)
+    if (is_close[p]) {
+      nc++; ck += rss[p]
+      if (out != "") print p > out
+    } else {
+      nk++
+    }
+    wmax(1, p); wmax(2, int(rss[p] / 1024)); wmax(3, et[p])
+    wmax(4, tty[p]); wmax(5, idlestr[p]); wmax(6, verd[p]); wmax(7, res[p])
+  }
+  if (nc > 0 && out != "") close(out)
+  printf "burn: idle agent sessions older than %s h (tty quiet >= %s m, cpu < 1%%, no tool running):\n", idle_h, tty_m
+  printf "  %s  %s  %s  %s  %s  %s  %s\n", \
+    pad("PID", W[1], 1), pad("RSS MiB", W[2], 1), pad("AGE", W[3], 0), \
+    pad("TTY", W[4], 0), pad("IDLE", W[5], 1), pad("VERDICT", W[6], 0), pad("RESUME", W[7], 0)
+  for (i = 1; i <= n; i++) {
+    p = ids[i]
+    printf "  %s  %s  %s  %s  %s  %s  %s\n", \
+      pad(p, W[1], 1), pad(int(rss[p] / 1024), W[2], 1), pad(et[p], W[3], 0), \
+      pad(tty[p], W[4], 0), pad(idlestr[p], W[5], 1), pad(verd[p], W[6], 0), pad(res[p], W[7], 0)
+  }
+  if (dry + 0) {
+    printf "burn: idle agents: %d would close (%d MiB RSS), %d kept\n", nc, int(ck / 1024), nk
+  } else {
+    printf "burn: idle agents: %d to close (%d MiB RSS), %d kept\n", nc, int(ck / 1024), nk
+  }
+}' "$cpu_file" "$enriched"
+  rm -f "$enriched"
+}
+
+I_PIDS=()
+I_START=()
+
+close_idle_agents() {
+  [ "${#I_PIDS[@]}" -gt 0 ] || return 0
+  say "closing ${#I_PIDS[@]} idle agent session(s) with SIGTERM"
+  local i pid st n left
+  for i in "${!I_PIDS[@]}"; do
+    pid=${I_PIDS[$i]}
+    [ "$pid" -gt 1 ] || continue
+    [ -O "/proc/$pid" ] || continue
+    st=$(stat_of "$pid") || continue
+    [ "${st%% *}" != Z ] && [ "${st##* }" = "${I_START[$i]}" ] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  # Wait up to 5 s; never escalate to STOP or KILL.
+  for ((n = 0; n < 25; n++)); do
+    left=0
+    for i in "${!I_PIDS[@]}"; do
+      st=$(stat_of "${I_PIDS[$i]}") || continue
+      [ "${st%% *}" != Z ] && [ "${st##* }" = "${I_START[$i]}" ] && left=1
+    done
+    [ "$left" = 0 ] && return 0
+    sleep 0.2
+  done
+  for i in "${!I_PIDS[@]}"; do
+    st=$(stat_of "${I_PIDS[$i]}") || continue
+    if [ "${st%% *}" != Z ] && [ "${st##* }" = "${I_START[$i]}" ]; then
+      say "idle agent ${I_PIDS[$i]} still alive after 5 s; leaving it alone"
+    fi
+  done
   return 0
 }
 
@@ -577,28 +897,43 @@ main() {
     return 0
   fi
 
-  local tbl plan rss cpu
+  local tbl plan rss cpu ups cand sample_list idle_close
+  local idle_hours=${BURN_IDLE_HOURS:-24}
+  local tty_idle_min=${BURN_TTY_IDLE_MIN:-60}
   tbl=$(mktemp)
   plan=$(mktemp)
   rss=$(mktemp)
   cpu=$(mktemp)
+  ups=$(mktemp)
+  cand=$(mktemp)
+  sample_list=$(mktemp)
+  idle_close=$(mktemp)
   # No $(...) around ps: its children must have this shell as parent (table()).
   table "$self" >"$tbl"
   classify "$user" "$self" <"$tbl" | awk '$1 == "KILL"' >"$plan"
   ps -e -o pid=,rss=,etime= >"$rss" 2>/dev/null
+  ps -u "$(id -u)" -w -w -o pid=,ppid=,rss=,etimes=,etime=,tty=,comm:16=,args= >"$ups" 2>/dev/null
+  find_idle_agents "$ups" "$self" "$idle_hours" >"$cand"
+  rm -f "$ups"
 
-  if [ -s "$plan" ]; then
+  cat "$plan" >"$sample_list"
+  awk -F'\t' '{ print "AGENT", $1 }' "$cand" >>"$sample_list"
+  if [ -s "$sample_list" ]; then
     say "sampling CPU for 1 s..."
-    sample_cpu "$plan" >"$cpu"
+    sample_cpu "$sample_list" >"$cpu"
   fi
+  rm -f "$sample_list"
   render_table "$plan" "$rss" "$cpu" "$tbl"
 
   if [ "$mode" = dry ]; then
+    eval_idle_agents "$cand" "$cpu" 1 "$idle_hours" "$tty_idle_min" ""
     say "dry run: nothing killed, no container stopped"
-    rm -f "$tbl" "$plan" "$rss" "$cpu"
+    rm -f "$tbl" "$plan" "$rss" "$cpu" "$cand" "$idle_close"
     clean_disk dry
     return 0
   fi
+
+  eval_idle_agents "$cand" "$cpu" 0 "$idle_hours" "$tty_idle_min" "$idle_close"
 
   local pid st why comm i
   local tofu=() rest=() tfint=() # tofu: SIGINT only; rest: STOP, TERM, KILL
@@ -615,7 +950,13 @@ main() {
       rest+=("$i")
     fi
   done <"$plan"
-  rm -f "$tbl" "$plan" "$rss" "$cpu"
+  while read -r pid; do
+    [ "$pid" -gt 1 ] 2>/dev/null || continue
+    st=$(stat_of "$pid") || continue
+    I_PIDS+=("$pid")
+    I_START+=("${st##* }")
+  done <"$idle_close"
+  rm -f "$tbl" "$plan" "$rss" "$cpu" "$cand" "$idle_close"
 
   if [ "${#K_PIDS[@]}" -gt 0 ]; then
     # 1. Freeze the rest so a loop cannot start a new job between steps.
@@ -640,10 +981,13 @@ main() {
     say "SIGKILL to $left stubborn process(es)"
   fi
 
-  # 5. Containers.
+  # 5. Idle agent TUIs (SIGTERM only, no escalation).
+  close_idle_agents
+
+  # 6. Containers.
   stop_containers
 
-  # 6. Give tofu up to 60 s to finish; it never gets STOP, TERM or KILL.
+  # 7. Give tofu up to 60 s to finish; it never gets STOP, TERM or KILL.
   if [ "${#tofu[@]}" -gt 0 ]; then
     wait_gone 60 "${tofu[@]}"
     for i in "${tofu[@]}"; do
@@ -651,7 +995,7 @@ main() {
     done
   fi
 
-  # 7. Disk cleanup.
+  # 8. Disk cleanup.
   clean_disk live
 
   uptime
