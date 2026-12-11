@@ -2,10 +2,12 @@
 # burn: free the agent VM fast. Run it INSIDE the guest when it is starved.
 # Kills every process of this user that is not an agent, an agent's MCP server
 # or infrastructure, then stops all Docker containers. No prompt.
-#   burn         list, kill, stop containers, show uptime and free
-#   burn -n      list only; kill nothing, stop nothing
-#   burn --plan  pure classifier: a TAB process table on stdin
-#                (pid, ppid, user, comm, args) -> KILL/KEEP lines. For tests.
+#   burn            list, kill, stop containers, clean old agent disk files, show uptime and free
+#   burn -n         list only + dry disk report; kill nothing, stop nothing, delete nothing
+#   burn --disk     clean old agent disk files only (live); no kill, no containers
+#   burn --disk -n  dry disk report only; delete nothing
+#   burn --plan     pure classifier: a TAB process table on stdin
+#                   (pid, ppid, user, comm, args) -> KILL/KEEP lines. For tests.
 # The rules live in one awk program, so live mode and --plan cannot drift.
 set -u
 
@@ -375,17 +377,196 @@ stop_containers() {
   docker stop -t 5 "${list[@]}" >/dev/null 2>&1 || say "docker stop reported an error"
 }
 
+clean_claude_versions() { # clean_claude_versions DRY UID HOME_PREFIX
+  local dry=$1 uid=$2 vdir="$3/.local/share/claude/versions"
+  [ -d "$vdir" ] && [ ! -L "$vdir" ] || return 0
+
+  local -a versions=()
+  local f
+  while IFS= read -r -d '' f; do
+    [ -n "$f" ] && versions+=("$f")
+  done < <(find "$vdir" -maxdepth 1 -xdev -type f -user "$uid" -print0 2>/dev/null | sort -zV)
+
+  local nv=${#versions[@]}
+  [ "$nv" -gt 1 ] || return 0
+
+  local -A exe_set=()
+  local p
+  while IFS= read -r -d '' p; do
+    [ -n "$p" ] && exe_set["$p"]=1
+  done < <(printf '%s\0' /proc/[0-9]*/exe | xargs -0 -r readlink -z 2>/dev/null)
+
+  local -a cmd_hits=()
+  local tok
+  while IFS= read -r -d '' tok; do
+    case $tok in *"$vdir"*) cmd_hits+=("$tok") ;; esac
+  done < <(printf '%s\0' /proc/[0-9]*/cmdline | xargs -0 -r cat 2>/dev/null)
+
+  local i count=0 bytes=0 size in_use rest
+  # Stop at nv - 1 so the newest version (last after sort -V) is always kept.
+  for ((i = 0; i < nv - 1; i++)); do
+    f=${versions[$i]}
+    [ -n "${open_fds[$f]:-}" ] && continue
+    in_use=0
+    if [ -n "${exe_set[$f]:-}" ]; then
+      in_use=1
+    elif [ "${#cmd_hits[@]}" -gt 0 ]; then
+      for tok in "${cmd_hits[@]}"; do
+        if [ "$tok" = "$f" ]; then
+          in_use=1
+          break
+        elif [[ "$tok" == *"$f"* ]]; then
+          rest=${tok#*"$f"}
+          # Guard against prefix false-match (e.g. 2.1.3 inside 2.1.336).
+          case $rest in "" | [[:space:]]* | \"* | \'* | \;* | \&* | \|* | \)*)
+            in_use=1
+            break
+            ;;
+          esac
+        fi
+      done
+    fi
+    [ "$in_use" = 1 ] && continue
+
+    size=$(stat -c %s -- "$f" 2>/dev/null) || size=0
+    if [ "$dry" = 1 ]; then
+      count=$((count + 1))
+      bytes=$((bytes + size))
+    elif rm -f -- "$f" 2>/dev/null; then
+      count=$((count + 1))
+      bytes=$((bytes + size))
+    fi
+  done
+
+  if [ "$count" -gt 0 ]; then
+    say "disk $vdir: $count file(s), $((bytes / 1048576)) MiB"
+    disk_total_bytes=$((disk_total_bytes + bytes))
+  fi
+  return 0
+}
+
+clean_age_root() { # clean_age_root DRY UID DAYS ROOT [PATH_GLOB]
+  local dry=$1 uid=$2 days=$3 root=$4 path_glob=${5:-}
+  [ -d "$root" ] && [ ! -L "$root" ] || return 0
+
+  local -a extra=()
+  local -a dir_extra=()
+  if [ -n "$path_glob" ]; then
+    extra=(-path "$path_glob/*")
+    dir_extra=(-path "$path_glob")
+  fi
+
+  # Snapshot old dirs before unlinking files: unlinking bumps parent mtime to now.
+  local -a old_dirs=()
+  local d
+  if [ "$dry" = 0 ]; then
+    while IFS= read -r -d '' d; do
+      [ -n "$d" ] && old_dirs+=("$d")
+    done < <(find "$root" -depth -mindepth 1 -xdev -type d -user "$uid" "${dir_extra[@]}" -mtime "+$days" -print0 2>/dev/null)
+  fi
+
+  local count=0 bytes=0 size path
+  while IFS= read -r -d '' size && IFS= read -r -d '' path; do
+    [ -n "$path" ] || continue
+    [ -n "${open_fds[$path]:-}" ] && continue
+    if [ "$dry" = 1 ]; then
+      count=$((count + 1))
+      bytes=$((bytes + size))
+    elif rm -f -- "$path" 2>/dev/null; then
+      count=$((count + 1))
+      bytes=$((bytes + size))
+    fi
+  done < <(find "$root" -xdev -type f -user "$uid" "${extra[@]}" -mtime "+$days" -printf '%s\0%p\0' 2>/dev/null)
+
+  if [ "$dry" = 0 ] && [ "${#old_dirs[@]}" -gt 0 ]; then
+    for d in "${old_dirs[@]}"; do
+      rmdir -- "$d" 2>/dev/null || true
+    done
+  fi
+
+  if [ "$count" -gt 0 ]; then
+    say "disk $root: $count file(s), $((bytes / 1048576)) MiB"
+    disk_total_bytes=$((disk_total_bytes + bytes))
+  fi
+  return 0
+}
+
+clean_disk() { # clean_disk dry|live
+  local dry=0
+  [ "${1:-}" = dry ] && dry=1
+
+  local home=${BURN_HOME:-$HOME}
+  local tmp=${BURN_TMPDIR:-/tmp}
+  local days=${BURN_DAYS:-7}
+  local uid
+  uid=$(id -u)
+  home=${home%/}
+  tmp=${tmp%/}
+
+  # Build the open-file set once before deleting so we never unlink an active fd.
+  local -A open_fds=()
+  local p
+  while IFS= read -r -d '' p; do
+    [ -n "$p" ] && open_fds["$p"]=1
+  done < <(printf '%s\0' /proc/[0-9]*/fd/* | xargs -0 -r readlink -z 2>/dev/null)
+
+  local disk_total_bytes=0
+  clean_claude_versions "$dry" "$uid" "$home"
+  clean_age_root "$dry" "$uid" "$days" "$home/.cache/claude-cli-nodejs" "*/mcp-logs-*"
+  clean_age_root "$dry" "$uid" "$days" "$home/.local/share/opencode/shell"
+  clean_age_root "$dry" "$uid" "$days" "$home/.local/share/opencode/tool-output"
+  clean_age_root "$dry" "$uid" "$days" "$home/.local/share/opencode/log"
+  clean_age_root "$dry" "$uid" "$days" "$home/.claude/debug"
+  clean_age_root "$dry" "$uid" "$days" "$home/.claude/shell-snapshots"
+  clean_age_root "$dry" "$uid" "$days" "$home/.claude/paste-cache"
+  clean_age_root "$dry" "$uid" "$days" "$tmp/claude-$uid"
+  clean_age_root "$dry" "$uid" "$days" "$tmp/opencode"
+
+  local total_mib=$((disk_total_bytes / 1048576))
+  if [ "$dry" = 1 ]; then
+    say "disk: would free $total_mib MiB"
+  else
+    say "disk: freed $total_mib MiB"
+  fi
+  return 0
+}
+
 main() {
   local mode=live
-  case ${1:-} in
-  "") ;;
-  -n) mode=dry ;;
-  --plan) mode=plan ;;
+  case $# in
+  0) ;;
+  1)
+    case $1 in
+    -n) mode=dry ;;
+    --plan) mode=plan ;;
+    --disk) mode=disk-live ;;
+    *)
+      printf 'usage: burn [-n | --plan | --disk [-n]]\n' >&2
+      return 2
+      ;;
+    esac
+    ;;
+  2)
+    if [ "$1" = --disk ] && [ "$2" = -n ]; then
+      mode=disk-dry
+    else
+      printf 'usage: burn [-n | --plan | --disk [-n]]\n' >&2
+      return 2
+    fi
+    ;;
   *)
-    printf 'usage: burn [-n | --plan]\n' >&2
+    printf 'usage: burn [-n | --plan | --disk [-n]]\n' >&2
     return 2
     ;;
   esac
+
+  if [ "$mode" = disk-live ]; then
+    clean_disk live
+    return 0
+  elif [ "$mode" = disk-dry ]; then
+    clean_disk dry
+    return 0
+  fi
 
   local user=${BURN_USER:-${USER:-$(id -un)}}
   local self=${BURN_SELF:-$$}
@@ -414,6 +595,7 @@ main() {
   if [ "$mode" = dry ]; then
     say "dry run: nothing killed, no container stopped"
     rm -f "$tbl" "$plan" "$rss" "$cpu"
+    clean_disk dry
     return 0
   fi
 
@@ -467,6 +649,9 @@ main() {
       alive "$i" && say "tofu ${K_PIDS[$i]} still finishing; let it end, or run tofu force-unlock later if its lock stays"
     done
   fi
+
+  # 7. Disk cleanup.
+  clean_disk live
 
   uptime
   free -h

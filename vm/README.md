@@ -72,8 +72,11 @@ prompt, and then stops every Docker container.
   them to finish, up to 60 s, then reports any still running. It never sends
   them STOP, TERM or KILL, so state locks release cleanly.
 - `bash vm/burn.test.sh` checks the classifier against a fixture process tree.
-- `burn -n` is a dry run: it lists the kill set and touches nothing.
+- `burn -n` is a dry run: it lists the kill set and prints the disk cleanup report without touching anything.
 - `burn -n` (and `burn`) print the kill list as a table with CPU now (1 s sample), RSS and age, grouped by owning agent (subtotal per group, real program names, colored on a terminal). The last column is the command to kill that one row by hand (`kill -INT` for tofu).
+- `burn --disk` runs disk cleanup only (`burn --disk -n` for a dry run; `burn` also runs it after stopping containers). It deletes old Claude Code binaries in `~/.local/share/claude/versions` (keeping the newest and any in use), plus files and empty directories older than 7 days (`BURN_DAYS`, default `7`) under `~/.cache/claude-cli-nodejs/*/mcp-logs-*`, `~/.local/share/opencode/{shell,tool-output,log}`, `~/.claude/{debug,shell-snapshots,paste-cache}`, `/tmp/claude-$(id -u)`, and `/tmp/opencode`.
+- **Disk cleanup never touches** session transcripts (`~/.claude/projects`), `opencode.db*`, the OpenCode plugin cache (`~/.cache/opencode`), symlinks, or any file held open by a process.
+- Swap in this VM is zram (compressed RAM), so disk cleanup frees disk space, not swap.
 - Agents may start their jobs again. Find the agent that loops and stop it.
 
 ### Rex server guard
