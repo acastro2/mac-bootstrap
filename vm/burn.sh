@@ -452,8 +452,9 @@ clean_age_root() { # clean_age_root DRY UID DAYS ROOT [PATH_GLOB]
   local -a extra=()
   local -a dir_extra=()
   if [ -n "$path_glob" ]; then
-    extra=(-path "$path_glob/*")
-    dir_extra=(-path "$path_glob")
+    # Anchor to the root: -path matches the whole path, and HOME may hold the pattern too.
+    extra=(-path "$root/$path_glob/*")
+    dir_extra=(-path "$root/$path_glob")
   fi
 
   # Snapshot old dirs before unlinking files: unlinking bumps parent mtime to now.
