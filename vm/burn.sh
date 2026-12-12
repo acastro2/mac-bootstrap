@@ -10,7 +10,7 @@
 #   burn --disk -n  dry disk report only; delete nothing
 #   burn --plan     pure classifier: a TAB process table on stdin
 #                   (pid, ppid, user, comm, args) -> KILL/KEEP lines. For tests.
-# Env knobs: BURN_DAYS (default 7), BURN_IDLE_HOURS (default 24), BURN_TTY_IDLE_MIN (default 60).
+# Env knobs: BURN_DAYS (default 7), BURN_IDLE_HOURS (default 24).
 # The rules live in one awk program, so live mode and --plan cannot drift.
 set -u
 
@@ -695,48 +695,102 @@ END {
 }' "$1"
 }
 
-# eval_idle_agents CAND_FILE CPU_FILE DRY IDLE_HOURS TTY_IDLE_MIN CLOSE_OUT:
-# check tty quiet time, CPU < 1%, and no shell descendant; render table and
-# write PIDs to close into CLOSE_OUT.
-eval_idle_agents() { # eval_idle_agents CAND_FILE CPU_FILE DRY IDLE_HOURS TTY_IDLE_MIN CLOSE_OUT
-  local cand=$1 cpu_file=$2 dry=$3 idle_hours=$4 tty_idle_min=$5 close_out=$6
+# eval_idle_agents CAND_FILE CPU_FILE DRY IDLE_HOURS CLOSE_OUT:
+# check session last activity (>= IDLE_HOURS), CPU < 1%, and no shell descendant;
+# render table and write PIDs to close into CLOSE_OUT.
+eval_idle_agents() { # eval_idle_agents CAND_FILE CPU_FILE DRY IDLE_HOURS CLOSE_OUT
+  local cand=$1 cpu_file=$2 dry=$3 idle_hours=$4 close_out=$5
   if [ ! -s "$cand" ]; then
     say "no idle agent sessions older than ${idle_hours} h"
     return 0
   fi
 
-  local now enriched pid rss etime tty kind has_sh args st_out atime mtime a_age m_age q_sec q_min q_ok cwd
+  local home=${BURN_HOME:-$HOME}
+  home=${home%/}
+  local db="$home/.local/share/opencode/opencode.db"
+  local have_sql=0
+  if command -v sqlite3 >/dev/null 2>&1 && [ -r "$db" ]; then have_sql=1; fi
+
+  local now enriched pid rss etime tty kind has_sh args cwd
+  local sid ts age_sec last_h last_state slug pdir
   now=$(date +%s)
   enriched=$(mktemp)
   while IFS=$'\t' read -r pid rss etime tty kind has_sh args; do
     [ -n "$pid" ] || continue
-    if st_out=$(stat -c '%X %Y' "/dev/$tty" 2>/dev/null); then
-      atime=${st_out%% *}
-      mtime=${st_out##* }
-      a_age=$((now - atime))
-      m_age=$((now - mtime))
-      q_sec=$((a_age < m_age ? a_age : m_age))
-      [ "$q_sec" -lt 0 ] && q_sec=0
-      q_min=$((q_sec / 60))
-      if [ "$q_sec" -ge $((tty_idle_min * 60)) ]; then q_ok=1; else q_ok=0; fi
-    else
-      q_min=-1
-      q_ok=0
-    fi
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+    last_h=-1
+    last_state="no_activity_data"
+    if [ "$kind" = opencode ]; then
+      sid=$(printf '%s\n' "$args" | awk '
+        match($0, /(^| )(-s|--session)[ =][^ ]+/) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^ /, "", s); sub(/^(-s|--session)[ =]/, "", s)
+          print s
+        }
+      ')
+      if [ -z "$sid" ]; then
+        last_state="no_session_id"
+      elif [ "$have_sql" = 1 ] && [[ "$sid" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+        ts=$(sqlite3 -readonly -cmd ".timeout 2000" "$db" "
+          SELECT MAX(t) FROM (
+            SELECT time_updated AS t FROM session_v2 WHERE id = '$sid' OR parent_id = '$sid'
+            UNION ALL
+            SELECT m.time_updated AS t FROM session_message m
+              JOIN session_v2 s ON m.session_id = s.id
+              WHERE s.id = '$sid' OR s.parent_id = '$sid'
+          );
+        " 2>/dev/null) || ts=""
+        if [[ "$ts" =~ ^[0-9]+$ ]]; then
+          [ "$ts" -gt 100000000000 ] && ts=$((ts / 1000))
+          age_sec=$((now - ts))
+          [ "$age_sec" -lt 0 ] && age_sec=0
+          last_h=$((age_sec / 3600))
+          if [ "$age_sec" -ge $((idle_hours * 3600)) ]; then
+            last_state="idle"
+          else
+            last_state="active"
+          fi
+        fi
+      fi
+    else
+      if [ -z "$cwd" ]; then
+        last_state="no_transcript"
+      else
+        slug=${cwd//[\/.]/-}
+        pdir="$home/.claude/projects/$slug"
+        if [ ! -d "$pdir" ]; then
+          last_state="no_transcript"
+        else
+          ts=$(find "$pdir" -type f -name '*.jsonl' -printf '%T@\n' 2>/dev/null |
+            awk 'BEGIN { m = -1 } { if ($1 + 0 > m) m = $1 + 0 } END { if (m >= 0) printf "%d\n", m }')
+          if [[ "$ts" =~ ^[0-9]+$ ]]; then
+            age_sec=$((now - ts))
+            [ "$age_sec" -lt 0 ] && age_sec=0
+            last_h=$((age_sec / 3600))
+            if [ "$age_sec" -ge $((idle_hours * 3600)) ]; then
+              last_state="idle"
+            else
+              last_state="active"
+            fi
+          else
+            last_state="no_transcript"
+          fi
+        fi
+      fi
+    fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$pid" "$rss" "$etime" "$tty" "$kind" "$has_sh" "$q_min" "$q_ok" "$cwd" "$args" >>"$enriched"
+      "$pid" "$rss" "$etime" "$tty" "$kind" "$has_sh" "$last_h" "$last_state" "$cwd" "$args" >>"$enriched"
   done <"$cand"
 
   awk -v f1="$enriched" -v f2="$cpu_file" -v dry="$dry" \
-      -v idle_h="$idle_hours" -v tty_m="$tty_idle_min" -v out="$close_out" '
+      -v idle_h="$idle_hours" -v out="$close_out" '
 FILENAME == f2 { cpu[$1] = $2; next }
 FILENAME == f1 {
   nf = split($0, t, "\t")
   p = t[1]
   ids[++n] = p
   rss[p] = t[2]; et[p] = t[3]; tty[p] = t[4]; kind[p] = t[5]
-  has_sh[p] = t[6] + 0; qmin[p] = t[7] + 0; qok[p] = t[8] + 0; cwd[p] = t[9]
+  has_sh[p] = t[6] + 0; lasth[p] = t[7] + 0; lstate[p] = t[8]; cwd[p] = t[9]
   a = t[10]; for (i = 11; i <= nf; i++) a = a " " t[i]
   args[p] = a
 }
@@ -774,11 +828,15 @@ END {
   nc = 0; nk = 0; ck = 0
   for (i = 1; i <= n; i++) {
     p = ids[i]
-    idlestr[p] = (qmin[p] < 0) ? "?" : (qmin[p] "m")
-    if (qmin[p] < 0) {
-      verd[p] = "keep: tty unreadable"; is_close[p] = 0
-    } else if (qok[p] == 0) {
-      verd[p] = "keep: tty active " qmin[p] "m ago"; is_close[p] = 0
+    laststr[p] = (lasth[p] < 0) ? "-" : (lasth[p] "h")
+    if (lstate[p] == "no_session_id") {
+      verd[p] = "keep: no session id"; is_close[p] = 0
+    } else if (lstate[p] == "no_transcript") {
+      verd[p] = "keep: no transcript"; is_close[p] = 0
+    } else if (lstate[p] == "no_activity_data") {
+      verd[p] = "keep: no activity data"; is_close[p] = 0
+    } else if (lstate[p] == "active") {
+      verd[p] = "keep: active " lasth[p] "h ago"; is_close[p] = 0
     } else if (!(p in cpu) || cpu[p] == "-") {
       verd[p] = "keep: exited"; is_close[p] = 0
     } else if (cpu[p] + 0 >= 1.0) {
@@ -796,18 +854,18 @@ END {
       nk++
     }
     wmax(1, p); wmax(2, int(rss[p] / 1024)); wmax(3, et[p])
-    wmax(4, tty[p]); wmax(5, idlestr[p]); wmax(6, verd[p]); wmax(7, res[p])
+    wmax(4, tty[p]); wmax(5, laststr[p]); wmax(6, verd[p]); wmax(7, res[p])
   }
   if (nc > 0 && out != "") close(out)
-  printf "burn: idle agent sessions older than %s h (tty quiet >= %s m, cpu < 1%%, no tool running):\n", idle_h, tty_m
+  printf "burn: idle agent sessions older than %s h (last activity >= %s h, cpu < 1%%, no tool running):\n", idle_h, idle_h
   printf "  %s  %s  %s  %s  %s  %s  %s\n", \
     pad("PID", W[1], 1), pad("RSS MiB", W[2], 1), pad("AGE", W[3], 0), \
-    pad("TTY", W[4], 0), pad("IDLE", W[5], 1), pad("VERDICT", W[6], 0), pad("RESUME", W[7], 0)
+    pad("TTY", W[4], 0), pad("LAST", W[5], 1), pad("VERDICT", W[6], 0), pad("RESUME", W[7], 0)
   for (i = 1; i <= n; i++) {
     p = ids[i]
     printf "  %s  %s  %s  %s  %s  %s  %s\n", \
       pad(p, W[1], 1), pad(int(rss[p] / 1024), W[2], 1), pad(et[p], W[3], 0), \
-      pad(tty[p], W[4], 0), pad(idlestr[p], W[5], 1), pad(verd[p], W[6], 0), pad(res[p], W[7], 0)
+      pad(tty[p], W[4], 0), pad(laststr[p], W[5], 1), pad(verd[p], W[6], 0), pad(res[p], W[7], 0)
   }
   if (dry + 0) {
     printf "burn: idle agents: %d would close (%d MiB RSS), %d kept\n", nc, int(ck / 1024), nk
@@ -899,7 +957,6 @@ main() {
 
   local tbl plan rss cpu ups cand sample_list idle_close
   local idle_hours=${BURN_IDLE_HOURS:-24}
-  local tty_idle_min=${BURN_TTY_IDLE_MIN:-60}
   tbl=$(mktemp)
   plan=$(mktemp)
   rss=$(mktemp)
@@ -926,14 +983,14 @@ main() {
   render_table "$plan" "$rss" "$cpu" "$tbl"
 
   if [ "$mode" = dry ]; then
-    eval_idle_agents "$cand" "$cpu" 1 "$idle_hours" "$tty_idle_min" ""
+    eval_idle_agents "$cand" "$cpu" 1 "$idle_hours" ""
     say "dry run: nothing killed, no container stopped"
     rm -f "$tbl" "$plan" "$rss" "$cpu" "$cand" "$idle_close"
     clean_disk dry
     return 0
   fi
 
-  eval_idle_agents "$cand" "$cpu" 0 "$idle_hours" "$tty_idle_min" "$idle_close"
+  eval_idle_agents "$cand" "$cpu" 0 "$idle_hours" "$idle_close"
 
   local pid st why comm i
   local tofu=() rest=() tfint=() # tofu: SIGINT only; rest: STOP, TERM, KILL
