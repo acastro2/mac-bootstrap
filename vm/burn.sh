@@ -10,7 +10,7 @@
 #   burn --disk -n  dry disk report only; delete nothing
 #   burn --plan     pure classifier: a TAB process table on stdin
 #                   (pid, ppid, user, comm, args) -> KILL/KEEP lines. For tests.
-# Env knobs: BURN_DAYS (default 7), BURN_IDLE_HOURS (default 24).
+# Env knobs: BURN_DAYS (default 7), BURN_IDLE_HOURS (default 24), BURN_MCP_GRACE (default 300).
 # The rules live in one awk program, so live mode and --plan cannot drift.
 set -u
 
@@ -628,11 +628,11 @@ clean_disk() { # clean_disk dry|live
   return 0
 }
 
-# find_idle_agents UPS_FILE SELF IDLE_HOURS: emit TAB rows for old claude/opencode
+# find_idle_agents UPS_FILE SELF IDLE_HOURS MCP_GRACE: emit TAB rows for old claude/opencode
 # TUI sessions of this user (excluding opencode serve, --print/-p, burn's ancestors,
 # and burn's own tty).
-find_idle_agents() { # find_idle_agents UPS_FILE SELF IDLE_HOURS
-  awk -v self="$2" -v min_sec="$(($3 * 3600))" '
+find_idle_agents() { # find_idle_agents UPS_FILE SELF IDLE_HOURS MCP_GRACE
+  awk -v self="$2" -v min_sec="$(($3 * 3600))" -v mcp_grace="$4" '
 {
   line = $0
   sub(/^ +/, "", line); pid = line; sub(/ .*/, "", pid); sub(/^[^ ]+ +/, "", line)
@@ -671,10 +671,10 @@ END {
   self_tty = (self in tty) ? tty[self] : "?"
   for (k = 1; k <= n; k++) {
     q = order[k]
-    if (!isshell(cm[q])) continue
+    is_sh = isshell(cm[q])
     r = par[q]
     for (g = 0; r != "" && (r in par) && g < 4096; g++) {
-      has_sh[r] = 1
+      if (is_sh || ((etimes[r] + 0) - (etimes[q] + 0) > mcp_grace + 0)) has_sh[r] = 1
       r = par[r]
     }
   }
@@ -957,6 +957,7 @@ main() {
 
   local tbl plan rss cpu ups cand sample_list idle_close
   local idle_hours=${BURN_IDLE_HOURS:-24}
+  local mcp_grace=${BURN_MCP_GRACE:-300}
   tbl=$(mktemp)
   plan=$(mktemp)
   rss=$(mktemp)
@@ -970,7 +971,7 @@ main() {
   classify "$user" "$self" <"$tbl" | awk '$1 == "KILL"' >"$plan"
   ps -e -o pid=,rss=,etime= >"$rss" 2>/dev/null
   ps -u "$(id -u)" -w -w -o pid=,ppid=,rss=,etimes=,etime=,tty=,comm:16=,args= >"$ups" 2>/dev/null
-  find_idle_agents "$ups" "$self" "$idle_hours" >"$cand"
+  find_idle_agents "$ups" "$self" "$idle_hours" "$mcp_grace" >"$cand"
   rm -f "$ups"
 
   cat "$plan" >"$sample_list"
