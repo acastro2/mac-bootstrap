@@ -14,8 +14,12 @@
 #   tunnel       `rex -S vm forward new -R 19988...` in the foreground; every
 #                minute the relay is probed inside the guest too, and the
 #                script exits so launchd rebuilds a dead tunnel.
-#   heal         every 5 min: copy the API keys and relay token when their
-#                hash changed, then run guest-heal.sh in the guest.
+#   rex link     `rex -S vm events` watches the VM Rex connection; a drop wakes
+#                the watch loop within seconds, and reconnect runs a heal pass
+#                at once (60 s poll stays as a backstop).
+#   heal         every 5 min (and at once on Rex reconnect): copy the API keys
+#                and relay token when their hash changed, then run
+#                guest-heal.sh in the guest.
 #   code bridge  the guest appends an absolute path to a request file; this
 #                opens VS Code on the Mac at that folder over Remote-SSH,
 #                resuming at a persisted byte offset, one open per path per
@@ -25,13 +29,14 @@
 # Modes: (none) everything; --step one VM step; --heal one heal pass (its
 # exit code); --open-line PATH one bridge request.
 # Test seams: VM_UP_ONCE, VM_UP_WAIT, VM_UP_BOOTSTRAP, VM_UP_STATE_DIR, REX_CLI,
-#             VM_UP_SESSION_TIMEOUT, VM_UP_RECHECK_WAIT.
+#             VM_UP_SESSION_TIMEOUT, VM_UP_RECHECK_WAIT, VM_UP_EVENTS.
 set -u
 
 VM="${AGENT_VM:-agent}"
 PORT=19988
 WAIT="${VM_UP_WAIT:-300}"
 TUNNEL="${DEN_BROWSE_TUNNEL:-1}"
+EVENTS="${VM_UP_EVENTS:-1}"
 BRIDGE_LIMIT=5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEN_ROOT="$(cd "$HERE/.." && pwd)"
@@ -400,8 +405,61 @@ open_bridge() {
 }
 
 # ── Loops ────────────────────────────────────────────────────────────
+wake_watch() {
+  local pid=${1:-}
+  [ -n "$pid" ] || pid=$(state_get watch.pid)
+  [ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null || true
+}
+
+watch_events() {
+  local watch_pid=${1:-} backoff=5 sleep_for=5 events_pid="" sleep_pid="" prev=""
+  trap '[ -n "${events_pid:-}" ] && kill "$events_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; state_set events.pid ""; exit 0' TERM INT EXIT
+  while :; do
+    if to_run 15 "$REX_CLI" -S vm whoami --json >/dev/null 2>&1; then
+      prev=$(state_get rex-link)
+      state_set rex-link up
+      backoff=5
+      if [ "$prev" = down ]; then
+        log "rex link up"
+        state_set heal-now 1
+        wake_watch "$watch_pid"
+      fi
+      "$REX_CLI" -S vm events --json >/dev/null 2>&1 &
+      events_pid=$!
+      state_set events.pid "$events_pid"
+      wait "$events_pid" 2>/dev/null || true
+      events_pid=""
+      state_set events.pid ""
+      if [ "$(state_get rex-link)" != down ]; then
+        log "rex link down"
+      fi
+      state_set rex-link down
+      wake_watch "$watch_pid"
+      sleep_for=5
+      backoff=10
+    else
+      if [ "$(state_get rex-link)" != down ]; then
+        log "rex link down"
+        state_set rex-link down
+        wake_watch "$watch_pid"
+      fi
+      sleep_for=$backoff
+      backoff=$((backoff * 2))
+      if [ "$backoff" -gt 60 ]; then
+        backoff=60
+      fi
+    fi
+    sleep "$sleep_for" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+}
+
 watch_loop() {
-  local tick=0
+  local tick=0 sleep_pid="" do_heal=0
+  trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true' USR1
+  trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
     vm_step || true
     if [ "$TUNNEL" = 1 ]; then
@@ -416,11 +474,21 @@ watch_loop() {
         exit 1
       fi
     fi
-    if [ "$((tick % 5))" -eq 0 ]; then
+    do_heal=0
+    if [ -f "$STATE/heal-now" ]; then
+      rm -f "$STATE/heal-now" 2>/dev/null || true
+      do_heal=1
+    fi
+    if [ "$((tick % 5))" -eq 0 ] || [ "$do_heal" = 1 ]; then
       heal || true
     fi
     tick=$((tick + 1))
-    sleep 60
+    if [ ! -f "$STATE/heal-now" ]; then
+      sleep 60 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
+    fi
   done
 }
 
@@ -550,10 +618,27 @@ if [ -n "${VM_UP_ONCE:-}" ]; then
   exit 0
 fi
 
+cleanup() {
+  local pids epid
+  epid=$(state_get events.pid)
+  [ -n "$epid" ] && kill "$epid" 2>/dev/null || true
+  pids=$(jobs -p)
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086  # one PID per word on purpose.
+    kill $pids 2>/dev/null || true
+  fi
+}
+
 watch_loop &
+WATCH_PID=$!
+state_set watch.pid "$WATCH_PID"
 open_bridge &
-# shellcheck disable=SC2046  # one PID per word on purpose.
-trap 'kill $(jobs -p) 2>/dev/null' EXIT
+if [ "$EVENTS" = 1 ] && [ -x "$REX_CLI" ]; then
+  watch_events "$WATCH_PID" &
+fi
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 if [ "$TUNNEL" = 1 ]; then
   if [ ! -x "$REX_CLI" ]; then
     log "Rex CLI not found at $REX_CLI; exiting so launchd retries after Rex is installed"
