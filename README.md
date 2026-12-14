@@ -147,6 +147,39 @@ A login agent, `io.mac-bootstrap.vm-up`, keeps the VM side working with nothing 
 
 `den vm down` is how you keep the VM off, because it turns the login agents off first. Logs: `den vm logs`.
 
+## Rex inside the den
+
+The `rex-config` phase (`lib/phases/55-rex-config.sh`) keeps the VM's Rex binary current and installs den's Rex config (`vm/rex/den.lua`). It runs only on Linux and is gated by `DEN_REX`.
+
+- **Upgrade:** checks `https://blob.superlogical.com/api/releases/rex/stable`, downloads the matching Linux tarball, checks its `sha256`, verifies `./rex version`, and swaps `~/.local/bin/rex` atomically. It never restarts the running Rex server. Restart when you are ready with `systemctl --user restart rex.service` (this ends running programs, and resume rules bring agents back).
+- **Config:** symlinks `~/.config/rex/den.lua` to `vm/rex/den.lua`, adds a guarded `pcall(require, "den")` block to `~/.config/rex/init.lua` without touching other lines, and validates with `~/.local/bin/rex config check`. Reload into a running server with `rex config reload`.
+
+### Palette actions
+
+All four actions live in category `den` and ship with no default key bindings.
+
+| Action | What it does |
+| --- | --- |
+| `den_open_project` | Picks a git repo under `~/Developer` and opens a shell window there (label: repo basename). |
+| `den_open_opencode` | Picks a git repo under `~/Developer` and opens a window running `opencode` in that directory. |
+| `den_open_claude` | Picks a git repo under `~/Developer` and opens a window running `claude` in that directory. |
+| `den_status` | Opens a shell window and runs `den` so the dashboard stays readable. |
+
+Bind any action to a key in `~/.config/rex/init.lua`:
+
+```lua
+rex.bind("cmd+shift+o", "den_open_project")
+```
+
+### Resume rules
+
+`vm/rex/den.lua` registers two `detect` resume rules so OpenCode sessions come back after a Rex restart:
+
+- `opencode-session`: matches `opencode -s <id>` (or `--session <id>`).
+- `opencode-session-dir`: matches `opencode -s <id> <dir>` for any directory under `~`.
+
+A plain `opencode` (new empty chat) is not matched. Claude Code uses Rex's built-in rule.
+
 ## Secrets: one Document
 
 Everything secret is in one 1Password Document named `den` (file `den.json`):
@@ -185,7 +218,7 @@ den never enables Developer Tools mode, never calls `tccutil`, and never edits t
 | --- | --- |
 | `DEN_MACOS_DEFAULTS` | Dock, key repeat, Finder and dark mode settings |
 | `DEN_TOUCHID_SUDO` | Touch ID for sudo |
-| `DEN_REX` | the Rex app, its skill, Rex Agent Restore |
+| `DEN_REX` | the Rex app, its skill, Rex Agent Restore, VM Rex config and upgrades |
 | `DEN_AGENTS` | the agent CLIs: a list (`opencode claude cortex`), or `0` to turn the phase off |
 | `DEN_OPENCODE_WEB` | the OpenCode web UI on the tailnet |
 | `DEN_VM` | the agent VM and its login agent |
