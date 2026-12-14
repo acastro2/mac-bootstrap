@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Daily VM disk cleanup. DRY_RUN=1 shows what would go, deletes nothing.
+# Rules: Docker unused >7d, /tmp/claude-* files >7d, orphan worktrees
+# untouched >14d, tool caches pruned with their own commands.
+set -uo pipefail
+
+DRY="${DRY_RUN:-0}"
+WT_ROOT="$HOME/Developer/.worktrees"
+LOG="$HOME/.local/state/vm-disk-cleanup.log"
+mkdir -p "$(dirname "$LOG")"
+exec > >(tee -a "$LOG") 2>&1
+
+run() { if [ "$DRY" = 1 ]; then echo "  [dry] $*"; else "$@"; fi; }
+avail() { df -h --output=avail / | tail -1 | tr -d ' '; }
+
+echo "== $(date -Is) dry=$DRY free_before=$(avail)"
+
+# 1. Docker: unused images, stopped containers, build cache older than 7 days.
+if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+  echo "-- docker"
+  # The containerd image store ignores `--filter until`, so age-check here.
+  run docker container prune -f --filter until=168h
+  used=$(docker ps -aq | xargs -r docker inspect -f '{{.Image}}' | sort -u)
+  cutoff=$(date -d '7 days ago' +%s)
+  docker images -q --no-trunc | sort -u | while read -r id; do
+    grep -qx "$id" <<<"$used" && continue
+    created=$(date -d "$(docker image inspect -f '{{.Created}}' "$id")" +%s 2>/dev/null) || continue
+    [ "$created" -lt "$cutoff" ] || continue
+    echo "  rmi $id $(docker image inspect -f '{{index .RepoTags 0}}' "$id" 2>/dev/null)"
+    run docker rmi -f "$id" >/dev/null
+  done
+  run docker builder prune -af --filter until=168h
+  docker system df | sed -n 2p
+fi
+
+# 2. Claude scratch under /tmp: files not modified for 7 days, then empty dirs.
+echo "-- /tmp/claude-*"
+for d in /tmp/claude-*; do
+  [ -d "$d" ] && [ -O "$d" ] || continue
+  n=$(find "$d" -xdev -type f -mtime +7 | wc -l)
+  echo "  $d: $n files >7d"
+  if [ "$DRY" != 1 ]; then
+    find "$d" -xdev -type f -mtime +7 -delete
+    find "$d" -xdev -mindepth 1 -type d -empty -delete
+  fi
+done
+
+# 3. Orphan worktrees: .git points to a gitdir that no longer exists,
+#    and no file inside changed in the last 14 days.
+echo "-- orphan worktrees"
+for w in "$WT_ROOT"/*/; do
+  w="${w%/}"; [ -f "$w/.git" ] || continue
+  gd=$(sed -n 's/^gitdir: //p' "$w/.git")
+  [ -n "$gd" ] && [ ! -e "$gd" ] || continue
+  if [ -n "$(find "$w" -xdev -mtime -14 -print -quit)" ]; then
+    echo "  keep $w (orphan, but touched <14d)"; continue
+  fi
+  echo "  remove $w ($(du -sh "$w" | cut -f1))"
+  run rm -rf -- "$w"
+done
+
+# 4. Tool caches: use each tool's own prune so installs stay consistent.
+echo "-- tool caches"
+command -v uv >/dev/null && run uv cache prune
+command -v pnpm >/dev/null && run pnpm store prune
+command -v pre-commit >/dev/null && run pre-commit gc
+command -v npm >/dev/null && [ "$DRY" != 1 ] && npm cache verify >/dev/null
+
+echo "== done free_after=$(avail)"
