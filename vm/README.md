@@ -207,12 +207,12 @@ On a new Mac:
 
 | What | How often | Fix |
 | --- | --- | --- |
-| VM running | 60 s | Starts a stopped VM once per backoff window (10 s → 1 m → 10 m → 1 h) |
+| VM stops or the Rex link drops | seconds (Rex event stream; 60 s backstop) | Noticed within seconds (Rex event stream), starts a stopped VM once per backoff window (10 s → 1 m → 10 m → 1 h), and heal runs at once on reconnect; 60 s poll stays as a backstop |
 | VM missing | 60 s | Rebuilds with the vm phase, at most once an hour |
 | Mac browse relay | 60 s | `browse serve` when 127.0.0.1:19988 does not answer; PID tracked, one try a minute |
 | Tunnel VM → relay | 60 s | Probes the relay **inside** the guest; if the Mac answers and the guest does not, exits so launchd rebuilds the tunnel |
-| API keys, relay token | 5 min | Copied in (mode 600) when the sha256 changed |
-| browse link, docker, rex, obsidian-sync, claude-rc | 5 min | `vm/guest-heal.sh`, piped into the guest |
+| API keys, relay token | 5 min (and on reconnect) | Copied in (mode 600) when the sha256 changed |
+| browse link, docker, rex, obsidian-sync, claude-rc | 5 min (and on reconnect) | `vm/guest-heal.sh`, piped into the guest |
 | `code` in the VM | instant | Opens VS Code on the Mac over Remote-SSH |
 
 Every `limactl shell` and `copy` is bounded with a timeout. State (backoff
