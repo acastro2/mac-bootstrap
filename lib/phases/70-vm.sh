@@ -273,6 +273,7 @@ vm_guest_provision() {
     esac
     if ! den_vm_to 3600 limactl shell "$vm" -- env \
       "DEN_REPO_URL=${REPO_URL:-}" "DEN_GUEST_DIR=$gdir" "DEN_VM_NAME=$vm" "OBSIDIAN_VAULT=$vault" \
+      "DEN_BREW_UPGRADE=${DEN_BREW_UPGRADE:-}" \
       bash -s <"$script"; then
       ui_warn "${script##*/} failed in $vm"
     fi
