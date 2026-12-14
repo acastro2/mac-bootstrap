@@ -197,9 +197,10 @@ link_valid_account() {
   [ "${#1}" -eq 12 ]
 }
 
-# Graph reachability for a single peer's source_port -> destination_port map.
-link_peer_reaches() {
-  local peer=$1 target=$2 stack=$3 cur next visited i
+# Graph reachability over the source_port -> destination_port map of every
+# rule, so a port cycle is caught on one peer and across lima/ec2.
+link_port_reaches() {
+  local target=$1 stack=$2 cur next visited i
   visited=" "
   while [ -n "$stack" ]; do
     cur=${stack%% *}
@@ -215,7 +216,7 @@ link_peer_reaches() {
       return 0
     fi
     for ((i = 0; i < LINK_SVC_COUNT; i++)); do
-      if [ "${LINK_SVC_PEERS[$i]}" = "$peer" ] && [ "${LINK_SVC_SRCS[$i]}" = "$cur" ]; then
+      if [ "${LINK_SVC_SRCS[$i]}" = "$cur" ]; then
         next=${LINK_SVC_DSTS[$i]}
         if [ "$next" = "$target" ]; then
           return 0
@@ -313,8 +314,8 @@ link_check_services() {
     return 1
   fi
   for ((i = 0; i < LINK_SVC_COUNT; i++)); do
-    if link_peer_reaches "${LINK_SVC_PEERS[$i]}" "${LINK_SVC_SRCS[$i]}" "${LINK_SVC_DSTS[$i]}"; then
-      link_err "config has a forwarding loop on peer ${LINK_SVC_PEERS[$i]} at port ${LINK_SVC_SRCS[$i]}"
+    if link_port_reaches "${LINK_SVC_SRCS[$i]}" "${LINK_SVC_DSTS[$i]}"; then
+      link_err "config has a forwarding loop at port ${LINK_SVC_SRCS[$i]}"
       return 1
     fi
   done
@@ -1273,11 +1274,19 @@ link_cmd_share() {
         n_exp[j]=${SHARE_EXPIRIES[$i]}
         j=$((j + 1))
       done
-      SHARE_NAMES=("${n_names[@]}")
-      SHARE_PEERS=("${n_peers[@]}")
-      SHARE_SRCS=("${n_srcs[@]}")
-      SHARE_DSTS=("${n_dsts[@]}")
-      SHARE_EXPIRIES=("${n_exp[@]}")
+      if [ "$j" -gt 0 ]; then
+        SHARE_NAMES=("${n_names[@]}")
+        SHARE_PEERS=("${n_peers[@]}")
+        SHARE_SRCS=("${n_srcs[@]}")
+        SHARE_DSTS=("${n_dsts[@]}")
+        SHARE_EXPIRIES=("${n_exp[@]}")
+      else
+        SHARE_NAMES=()
+        SHARE_PEERS=()
+        SHARE_SRCS=()
+        SHARE_DSTS=()
+        SHARE_EXPIRIES=()
+      fi
       SHARE_COUNT=$j
       link_shares_write || true
       link_reconcile_locked >/dev/null 2>&1 || true
@@ -1321,11 +1330,19 @@ link_cmd_unshare() {
     j=$((j + 1))
   done
   if [ "$removed" = 1 ]; then
-    SHARE_NAMES=("${n_names[@]}")
-    SHARE_PEERS=("${n_peers[@]}")
-    SHARE_SRCS=("${n_srcs[@]}")
-    SHARE_DSTS=("${n_dsts[@]}")
-    SHARE_EXPIRIES=("${n_exp[@]}")
+    if [ "$j" -gt 0 ]; then
+      SHARE_NAMES=("${n_names[@]}")
+      SHARE_PEERS=("${n_peers[@]}")
+      SHARE_SRCS=("${n_srcs[@]}")
+      SHARE_DSTS=("${n_dsts[@]}")
+      SHARE_EXPIRIES=("${n_exp[@]}")
+    else
+      SHARE_NAMES=()
+      SHARE_PEERS=()
+      SHARE_SRCS=()
+      SHARE_DSTS=()
+      SHARE_EXPIRIES=()
+    fi
     SHARE_COUNT=$j
     link_shares_write || {
       link_unlock

@@ -105,7 +105,7 @@ The validator rejects:
 | Service name starting with `-` or containing shell metacharacters | Argument and shell injection guard |
 | Duplicate service name | Ambiguous allowlist |
 | Duplicate destination port on the same peer | Two listeners cannot bind the same loopback port |
-| Port cycle on one peer, for example `3000 -> 4000` and `4000 -> 3000` | Forwarding loop guard |
+| Port cycle on one peer or across peers, for example `lima 3000 4000` with `lima 4000 3000` or `ec2 4000 3000` | Forwarding loop guard |
 
 `share` and `unshare` also reject an unknown peer, non-numeric port, port outside
 1024-9999, or a leading `-` argument. There is no wildcard peer, no `all`, and
