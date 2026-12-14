@@ -89,7 +89,9 @@ Toggles (all default as shown in `config.env`):
 | `DEN_VM=1` | vm, vm-mcp, vm-harness, vm-backup (and the vm-up login agent) |
 | `DEN_PARALLEL=1` | run the VM phases (`--lane vm`) in one background lane during `den up` |
 | `DEN_BROWSE_TUNNEL=1` | browse relay + tunnel in vm-up |
-| `DEN_NIGHTLY=1` | `nightly` phase: installs `~/Library/LaunchAgents/io.mac-bootstrap.nightly.plist` (04:00 `den nightly`); `0` unloads and removes it |
+| `DEN_NIGHTLY=1` | `nightly` phase: installs `~/Library/LaunchAgents/io.mac-bootstrap.nightly.plist` on macOS, or `~/.config/systemd/user/den-nightly.{service,timer}` on EC2 Linux (04:00 `den nightly`); `0` disables and removes them |
+| `DEN_NIGHTLY_TZ=""` | optional IANA timezone for the Linux `den-nightly.timer` `OnCalendar` line (empty = host time; set per machine in `~/.config/den/local.env`; validated with `systemd-analyze calendar`) |
+| `DEN_NIGHTLY_LOCAL=0` | set `1` to allow `den nightly` and the `nightly` systemd timer on a non-EC2 Linux host (Lima guests stay driven by the Mac when unset) |
 
 Runtime env: `DEN_BREW_UPGRADE=1` makes `lib/phases/20-packages.sh` run `brew update` and `brew bundle --upgrade` instead of `--no-upgrade`, and `lib/phases/70-vm.sh` passes it into the guest `den up`. Set by `den nightly`.
 
@@ -257,7 +259,7 @@ den vm backup|restore  one encrypted copy of the VM in a restic repo (OneDrive);
 den clean [--dry-run] [--host-drift] [--yes]   safe: only registry/Brewfile items, snapshot, typed confirm (--host-drift never takes --yes)
 den sessions export|import <file>   safe import: snapshot, temp extract, verify, swap
 den update              git pull --ff-only, then den up
-den nightly             Mac only: 04:00 unattended pull, DEN_BREW_UPGRADE=1 den up, idle-only Rex/VM restart, notify on failure
+den nightly             Mac / EC2 Linux: 04:00 unattended pull, DEN_BREW_UPGRADE=1 den up, idle-only Rex/VM/host restart, notify/log on failure
 den help [cmd] / den --version
 ```
 
