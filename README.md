@@ -246,6 +246,7 @@ Import checks every path in the archive, takes a snapshot of what it replaces, e
 - **`den doctor` shows host drift.** Something was installed outside the Brewfiles. Add it to the right Brewfile, or remove it with `den clean --host-drift`.
 - **Certificate or proxy errors.** Corporate TLS inspection (Cisco Umbrella, Secure Access, GSA). Drop the CA bundle at `~/.config/corporate-ca-bundle.pem`; the shell exports it to Node, Python, curl, git and the AWS SDKs.
 - **The VM is not coming back.** `den vm status`, then `den vm logs`. `den vm rebuild` starts over, and it asks you to type the VM name first.
+- **Typing in a VM Rex tab lags.** Run `bash vm/lag-probe.sh` on the Mac. It times each hop a keystroke crosses (SSH, the Rex API call, wakeup lag and CPU pressure in the guest) and changes nothing. In the VM, lag comes from agent load: at load 30 on 12 vCPUs (40-50% CPU pressure) a woken task waited up to 66 ms; at normal load, 3 ms. If the guest line is the slow one, close idle agents (`burn`) or give the VM more CPUs (`VM_CPUS` in `~/.config/den/local.env`).
 
 ## Working on den
 
