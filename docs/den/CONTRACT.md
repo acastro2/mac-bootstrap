@@ -87,6 +87,7 @@ Toggles (all default as shown in `config.env`):
 | `DEN_REX=1` | rex, rex-restore |
 | `DEN_OPENCODE_WEB=1` | opencode-web |
 | `DEN_VM=1` | vm, vm-mcp, vm-harness, vm-backup (and the vm-up login agent) |
+| `DEN_PARALLEL=1` | run the VM phases (`--lane vm`) in one background lane during `den up` |
 | `DEN_BROWSE_TUNNEL=1` | browse relay + tunnel in vm-up |
 
 ### Phase registry
@@ -99,12 +100,16 @@ den_phase rex-restore \
   --about "Resume Claude Code and Cursor chats after a Rex restart" \
   --os macos|linux|any \
   --toggle DEN_REX \
-  --needs "brew rex-app"
+  --needs "brew rex-app" \
+  --lane vm \
+  --after secrets
 phase_rex_restore() { ...; }
 ```
 
 `den_phase` appends to the ordered registry. Names are lowercase with `-`;
-the function is `phase_` plus the name with `-` → `_`.
+the function is `phase_` plus the name with `-` → `_`. `--lane <name>` and
+`--after <phase>` are optional: phases in `--lane vm` run together in one
+background job when `DEN_PARALLEL=1`.
 
 ### Needs
 
@@ -142,6 +147,30 @@ For each registered phase in order:
    A phase may call `den_skip "reason" "fix"` (exit 0, status `skipped`) or
    `den_fail "reason" "fix"` (status `failed`). Any other nonzero exit →
    `failed` with reason `exited <code>` and fix `den up --only=<name>`.
+
+**Background lane (`--lane vm`, `DEN_PARALLEL=1`).** When `DEN_PARALLEL=1`,
+`--dry-run` is off, and at least one selected phase declares `--lane vm`:
+
+- **Ordering rule:** all selected `vm` lane phases run in registry order inside
+  one background job, started right after the `--after` phase of the lane's
+  first selected phase has finished (or been skipped/not selected). The
+  foreground writes `$DEN_RUNTIME/done/<phase>` after each non-lane phase (and
+  `_fg_done` when the foreground loop finishes); any later lane phase with its
+  own `--after <phase>` (e.g. `vm-harness --after harness`) waits for that
+  marker (bounded by `DEN_LANE_WAIT_TIMEOUT`, default 1800 s) before running.
+- **Output:** the lane redirects stdout/stderr to `$DEN_RUNTIME/lane-vm.log`
+  (no interleaving). The parent prints one `ui_info` line when the lane starts,
+  joins the lane PID after the foreground finishes, then prints the log before
+  `ui_summary`. Interrupts (`INT`/`TERM`/`HUP`) kill the lane's process tree.
+- **Results file:** inside the lane, `den_record` appends one tab-separated
+  line per phase (`phase`, `status`, `seconds`, `reason`, `fix`) to
+  `$DEN_RUNTIME/lane-vm.results` (with its own `DEN_PHASE_STATUS_FILE`). After
+  the join, the parent reads it and calls `den_record` in registry order so
+  `ui_summary`, `last-run.json`, and `den fix` see every phase once. Any
+  selected lane phase missing from the file (lane crashed) is recorded as
+  `failed` with reason `background lane exited` and fix `den up --only=<phase>`.
+- `DEN_PARALLEL=0`, `--dry-run`, or a run with no selected `--lane vm` phases
+  (including every non-macOS host) runs sequentially.
 
 ### State
 

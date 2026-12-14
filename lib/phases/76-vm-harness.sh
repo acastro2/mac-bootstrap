@@ -12,7 +12,9 @@ den_phase vm-harness \
   --title "Harness TLS and passkey in the VM" \
   --about "one mkcert CA on the Mac and in the VM, and one shared harness passkey.json" \
   --os macos \
-  --toggle DEN_VM
+  --toggle DEN_VM \
+  --lane vm \
+  --after harness
 
 # Guest side. Modes: hashes (print "<name> <sha256|->"), getpasskey (print
 # passkey.json in base64), put (stdin lines "<ca|key|passkey> <base64>", then

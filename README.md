@@ -121,8 +121,11 @@ The VM is the dev box. The Mac keeps what needs the Mac.
 flowchart TD
   A[den up] --> P[Preflight: what can this machine do?<br/>sudo · network · 1Password · gh · disk]
   P --> H[Ask everything now<br/>sudo once · op · gh · ob · privacy panes]
-  H --> R[Phases, unattended, in order]
-  R --> D{each phase}
+  H --> R[Mac phases up to secrets]
+  R --> FG[Remaining Mac phases]
+  R -->|DEN_PARALLEL=1| VM[VM lane in background<br/>vm · vm-mcp · vm-backup · vm-harness]
+  FG & VM --> J[Join VM lane + print its log]
+  J --> D{each phase}
   D -->|needs met| OK[done]
   D -->|missing access| SK[skipped: reason + fix]
   D -->|error| FL[failed: reason + fix, run continues]
@@ -130,7 +133,7 @@ flowchart TD
   S --> F[den fix reruns only skipped and failed]
 ```
 
-The VM phase runs the same `den` inside the guest. It streams the Mac's checkout in first, so the guest always runs the same version as the Mac, with no push and no clone.
+With `DEN_PARALLEL=1` (the default), the VM phases run in one background lane after `secrets` while the remaining Mac phases finish, then join before the summary. The VM phase runs the same `den` inside the guest. It streams the Mac's checkout in first, so the guest always runs the same version as the Mac, with no push and no clone.
 
 ## Self-healing
 
