@@ -107,6 +107,43 @@ den_secret() {
   jq -r "$path // empty" "$file" 2>/dev/null || true
 }
 
+den_render_secret_files() {
+  local dir=${1:-} file=${DEN_SECRETS_FILE:-} count="" key tmp written=0
+  if [ -z "$dir" ]; then
+    den_fail "den_render_secret_files needs a directory" "fix the phase that calls it"
+  fi
+  if [ -z "$file" ] || [ ! -r "$file" ]; then
+    den_skip "no secrets bundle loaded" "drop den.json at ~/den.json, or approve the 1Password prompt"
+  fi
+  den_secrets_valid "$file" || den_skip "the secrets bundle is invalid" "fix ~/den.json, then run den fix"
+  count=$(jq -r '.env | length' "$file" 2>/dev/null) || count=0
+  if [ "${count:-0}" -eq 0 ]; then
+    den_skip "the secrets bundle has no env keys" "add env keys to the den document or ~/den.json"
+  fi
+  umask 077
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  # Do not delete stale files in $dir; keep rendering additive and simple.
+  while IFS= read -r key; do
+    case $key in
+      ''|*[!A-Za-z0-9_]*)
+        ui_warn "secrets: skipping env key with an invalid name: $key"
+        continue
+        ;;
+    esac
+    tmp="$dir/$key.tmp.$$.den"
+    if ! jq -j --arg k "$key" '.env[$k]' "$file" >"$tmp"; then
+      rm -f "$tmp"
+      den_fail "could not render secret file for $key" "report this as a den bug"
+    fi
+    chmod 600 "$tmp"
+    mv "$tmp" "$dir/$key"
+    chmod 600 "$dir/$key"
+    written=$((written + 1))
+  done < <(jq -r '.env | keys[]' "$file")
+  ui_ok "wrote $written secret files to $dir"
+}
+
 den_render_env() {
   local out=${1:-} file=${DEN_SECRETS_FILE:-} count="" dir tmp key value escaped
   if [ -z "$out" ]; then

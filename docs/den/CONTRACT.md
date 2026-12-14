@@ -231,6 +231,14 @@ escaping (`'` → `'\''`), mode 600, then `zsh -n`. It never replaces an
 existing file with an empty set: if the bundle has no `env`, it skips with a
 reason. The old file is kept as `<out>.bak` before replace.
 
+`den_render_secret_files <dir>` writes each `env` key as its own raw file
+(`<dir>/<KEY>`, no trailing newline, mode 600) in `<dir>` (mode 700), using
+`umask 077` and temp-file rename. `phase_secrets` renders
+`~/.config/opencode/.secrets` before `den_render_env` (which purges a local
+source file), and `vm_sync_keys` copies those files into the Lima VM, so
+OpenCode can read keys via `{file:...}` even when started without an
+interactive shell.
+
 ## CLI (bin/den)
 
 ```text
