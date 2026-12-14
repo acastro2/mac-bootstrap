@@ -310,6 +310,7 @@ vm_rex_server() {
     ui_info "rex server already running in $vm"
     return 0
   fi
+  den_lane_wait_for rex
   cli=$(den_vm_rex_cli) || cli=""
   if [ -z "$cli" ]; then
     ui_warn "Rex CLI not found; open Rex once, then run: den up --only=vm"

@@ -802,9 +802,8 @@ den_run_one() {
 #   (~/.local/bin/browse, ~/.local/bin/code), sudo-touchid (last phase that
 #   calls brew — avoids Homebrew lock contention), ssh (~/.ssh/config, which
 #   den_vm_ssh_include also rewrites), secrets (~/.config/zsh/.api-keys.zsh,
-#   which vm_sync_keys copies into the VM). Note: vm_rex_server also looks for
-#   Rex.app (52-rex), which only warns if absent on a brand-new Mac and is
-#   reached only after VM create/provision finishes.
+#   which vm_sync_keys copies into the VM). Before vm_rex_server looks for the
+#   Rex CLI (installed by 52-rex), it calls `den_lane_wait_for rex`.
 # - vm-mcp (72): packages (limactl, jq), vm (VM Running + Claude Code in guest).
 # - vm-backup (74): packages (restic, jq); secrets loaded in preflight.
 # - vm-harness (76): packages (limactl, mkcert), vm (VM Running), harness (56,
@@ -816,6 +815,7 @@ den_lane_wait_for() {
   local phase=${1:-} marker="$DEN_RUNTIME/done/$1" fg_done="$DEN_RUNTIME/done/_fg_done"
   local waited=0 timeout=${DEN_LANE_WAIT_TIMEOUT:-1800}
   [ -n "$phase" ] || return 0
+  [ -n "${DEN_LANE_RESULTS_FILE:-}" ] || return 0
   while [ ! -f "$marker" ] && [ ! -f "$fg_done" ]; do
     if [ "$waited" -ge "$timeout" ]; then
       ui_warn "lane wait timed out after ${timeout}s for phase $phase"

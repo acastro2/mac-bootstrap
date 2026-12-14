@@ -158,6 +158,8 @@ For each registered phase in order:
   `_fg_done` when the foreground loop finishes); any later lane phase with its
   own `--after <phase>` (e.g. `vm-harness --after harness`) waits for that
   marker (bounded by `DEN_LANE_WAIT_TIMEOUT`, default 1800 s) before running.
+  A lane phase body may also call `den_lane_wait_for <phase>` mid-phase (no-op
+  outside a background lane; e.g. `vm` waits for `rex` before `vm_rex_server`).
 - **Output:** the lane redirects stdout/stderr to `$DEN_RUNTIME/lane-vm.log`
   (no interleaving). The parent prints one `ui_info` line when the lane starts,
   joins the lane PID after the foreground finishes, then prints the log before
