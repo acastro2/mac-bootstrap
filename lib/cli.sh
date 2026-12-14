@@ -920,14 +920,81 @@ EOF
   mv "$tmp" "$target"
 }
 
+# den_nightly_parse_verdict <rex_rc> <rex_out>: parse the first-line verdict
+# from vm/rex-idle-restart.sh with exact-token matching. Unparsable, empty, or
+# non-zero exit is treated as busy (no restart, no reboot).
+den_nightly_parse_verdict() { # rex_rc rex_out
+  local rex_rc=$1 rex_out=$2
+  local tok1="" tok2="" tok3="" extra=""
+  DEN_VERDICT_LINE=$(printf '%s\n' "$rex_out" | sed -n '1p')
+  DEN_VERDICT_SUMMARY=$(printf '%s\n' "$rex_out" | sed -n '2p')
+  DEN_VERDICT_IDLE="busy"
+  DEN_VERDICT_REX_PENDING="0"
+  DEN_VERDICT_VM_REBOOT="0"
+  DEN_VERDICT_VALID=0
+  DEN_VERDICT_REX_STATUS=""
+  DEN_VERDICT_STEP_FAIL=""
+
+  if [ "$rex_rc" -eq 0 ] && [ -n "$DEN_VERDICT_LINE" ]; then
+    IFS=' ' read -r tok1 tok2 tok3 extra <<EOF
+$DEN_VERDICT_LINE
+EOF
+    if [ -z "$extra" ]; then
+      case $tok1 in
+        DEN_IDLE=idle) DEN_VERDICT_IDLE=idle ;;
+        DEN_IDLE=busy) DEN_VERDICT_IDLE=busy ;;
+        *) DEN_VERDICT_IDLE="" ;;
+      esac
+      case $tok2 in
+        DEN_REX_PENDING=0) DEN_VERDICT_REX_PENDING=0 ;;
+        DEN_REX_PENDING=1) DEN_VERDICT_REX_PENDING=1 ;;
+        *) DEN_VERDICT_REX_PENDING="" ;;
+      esac
+      case $tok3 in
+        DEN_VM_REBOOT=0) DEN_VERDICT_VM_REBOOT=0 ;;
+        DEN_VM_REBOOT=1) DEN_VERDICT_VM_REBOOT=1 ;;
+        *) DEN_VERDICT_VM_REBOOT="" ;;
+      esac
+      if [ -n "$DEN_VERDICT_IDLE" ] && [ -n "$DEN_VERDICT_REX_PENDING" ] && [ -n "$DEN_VERDICT_VM_REBOOT" ]; then
+        DEN_VERDICT_VALID=1
+      fi
+    fi
+  fi
+
+  if [ "$rex_rc" -ne 0 ]; then
+    DEN_VERDICT_REX_STATUS="failed (exit $rex_rc)"
+    DEN_VERDICT_STEP_FAIL="rex-idle-restart"
+    DEN_VERDICT_IDLE="busy"
+    DEN_VERDICT_VM_REBOOT="0"
+  elif [ "$DEN_VERDICT_VALID" != 1 ]; then
+    DEN_VERDICT_REX_STATUS="unparsable verdict (treated as busy)"
+    DEN_VERDICT_IDLE="busy"
+    DEN_VERDICT_VM_REBOOT="0"
+  elif [ -n "$DEN_VERDICT_SUMMARY" ]; then
+    DEN_VERDICT_REX_STATUS=$DEN_VERDICT_SUMMARY
+  else
+    DEN_VERDICT_REX_STATUS=$DEN_VERDICT_LINE
+  fi
+}
+
 den_cmd_nightly() {
   if [ $# -gt 0 ]; then
     den_die "den nightly takes no arguments"
   fi
-  if [ "$(den_os)" != macos ]; then
-    den_die "den nightly runs only on macOS"
-  fi
   den_config_load
+  local host_os
+  host_os=$(den_os)
+  case $host_os in
+    macos) ;;
+    linux)
+      if ! den_nightly_local_enabled; then
+        den_die "den nightly does not run inside a Lima guest; the Mac drives it (set DEN_NIGHTLY_LOCAL=1 on a standalone Linux host)"
+      fi
+      ;;
+    *)
+      den_die "den nightly runs only on macOS or EC2 Linux"
+      ;;
+  esac
   den_state_dir_init
 
   local log="$DEN_STATE_DIR/nightly.log"
@@ -944,8 +1011,7 @@ den_cmd_nightly() {
   local failed_list="" step_fail="" rc=0
   local branch="" base="" default_branch="" dirty=""
   local vm=${AGENT_VM:-} rex_out="" rex_rc=0 vm_rc=0
-  local verdict_line="" summary_line="" v_idle="" v_rex_pending="" v_vm_reboot="" v_valid=0
-  local tok1="" tok2="" tok3="" extra=""
+  local rex_script="${DEN_REX_IDLE_SCRIPT:-$DEN_ROOT/vm/rex-idle-restart.sh}"
   local notify_parts="" p="" msg="" esc_msg=""
 
   started=$(den_now)
@@ -992,79 +1058,74 @@ den_cmd_nightly() {
   fi
   printf '[%s] den up: exit=%s\n' "$(den_now)" "$rc" >>"$log"
 
-  # (c) Guest Rex idle check / restart, and VM reboot when idle.
-  if ! den_toggle_on DEN_VM || [ -z "$vm" ]; then
-    rex_status="skipped: DEN_VM off"
-  elif ! command -v limactl >/dev/null 2>&1; then
-    rex_status="skipped: limactl missing"
-  elif [ ! -r "$DEN_ROOT/vm/rex-idle-restart.sh" ]; then
-    rex_status="failed: missing vm/rex-idle-restart.sh"
-    step_fail="${step_fail:+$step_fail, }rex-idle-restart"
-  else
-    rex_rc=0
-    rex_out=$(den_vm_to 60 limactl shell "$vm" -- bash -c "${DEN_GUEST_ENV}bash -s" \
-      <"$DEN_ROOT/vm/rex-idle-restart.sh" 2>>"$log") || rex_rc=$?
-    verdict_line=$(printf '%s\n' "$rex_out" | sed -n '1p')
-    summary_line=$(printf '%s\n' "$rex_out" | sed -n '2p')
-    v_idle="busy"
-    v_rex_pending="0"
-    v_vm_reboot="0"
-    v_valid=0
-    if [ "$rex_rc" -eq 0 ] && [ -n "$verdict_line" ]; then
-      tok1=""
-      tok2=""
-      tok3=""
-      extra=""
-      IFS=' ' read -r tok1 tok2 tok3 extra <<EOF
-$verdict_line
-EOF
-      if [ -z "$extra" ]; then
-        case $tok1 in
-          DEN_IDLE=idle) v_idle=idle ;;
-          DEN_IDLE=busy) v_idle=busy ;;
-          *) v_idle="" ;;
-        esac
-        case $tok2 in
-          DEN_REX_PENDING=0) v_rex_pending=0 ;;
-          DEN_REX_PENDING=1) v_rex_pending=1 ;;
-          *) v_rex_pending="" ;;
-        esac
-        case $tok3 in
-          DEN_VM_REBOOT=0) v_vm_reboot=0 ;;
-          DEN_VM_REBOOT=1) v_vm_reboot=1 ;;
-          *) v_vm_reboot="" ;;
-        esac
-        if [ -n "$v_idle" ] && [ -n "$v_rex_pending" ] && [ -n "$v_vm_reboot" ]; then
-          v_valid=1
-        fi
-      fi
-    fi
-    if [ "$rex_rc" -ne 0 ]; then
-      rex_status="failed (exit $rex_rc)"
+  # (c) Rex idle check / restart, and VM or host reboot when idle.
+  # When both rex restart and reboot are pending and idle, vm/rex-idle-restart.sh
+  # returns early without restarting rex.service so reboot wins (a full reboot
+  # starts rex.service fresh with the new binary, avoiding a double restart).
+  if [ "$host_os" = macos ]; then
+    if ! den_toggle_on DEN_VM || [ -z "$vm" ]; then
+      rex_status="skipped: DEN_VM off"
+    elif ! command -v limactl >/dev/null 2>&1; then
+      rex_status="skipped: limactl missing"
+    elif [ ! -r "$rex_script" ]; then
+      rex_status="failed: missing vm/rex-idle-restart.sh"
       step_fail="${step_fail:+$step_fail, }rex-idle-restart"
-    elif [ "$v_valid" != 1 ]; then
-      rex_status="unparsable verdict (treated as busy)"
-      v_idle="busy"
-      v_vm_reboot="0"
-    elif [ -n "$summary_line" ]; then
-      rex_status=$summary_line
     else
-      rex_status=$verdict_line
-    fi
-    printf '[%s] guest rex-idle-restart: verdict=%s summary=%s\n' "$(den_now)" "${verdict_line:-empty}" "$rex_status" >>"$log"
-    if [ "$rex_rc" -eq 0 ] && [ "$v_valid" = 1 ] && [ "$v_idle" = idle ] && [ "$v_vm_reboot" = 1 ]; then
-      printf '[%s] VM reboot required and all panes idle; running den vm restart\n' "$(den_now)" >>"$log"
-      vm_rc=0
-      DEN_UI=plain DEN_STATE_DIR="$DEN_STATE_DIR" DEN_CONFIG="$DEN_CONFIG" \
-        "$DEN_ROOT/bin/den" vm restart </dev/null >>"$log" 2>&1 || vm_rc=$?
-      if [ "$vm_rc" -eq 0 ]; then
-        vm_status="restarted"
-      else
-        vm_status="restart-failed"
-        step_fail="${step_fail:+$step_fail, }vm restart"
+      rex_rc=0
+      rex_out=$(den_vm_to 60 limactl shell "$vm" -- bash -c "${DEN_GUEST_ENV}bash -s" \
+        <"$rex_script" 2>>"$log") || rex_rc=$?
+      den_nightly_parse_verdict "$rex_rc" "$rex_out"
+      rex_status=$DEN_VERDICT_REX_STATUS
+      if [ -n "$DEN_VERDICT_STEP_FAIL" ]; then
+        step_fail="${step_fail:+$step_fail, }$DEN_VERDICT_STEP_FAIL"
       fi
-    elif [ "$v_valid" = 1 ] && [ "$v_vm_reboot" = 1 ]; then
-      vm_status="reboot-pending"
+      printf '[%s] guest rex-idle-restart: verdict=%s summary=%s\n' "$(den_now)" "${DEN_VERDICT_LINE:-empty}" "$rex_status" >>"$log"
+      if [ "$rex_rc" -eq 0 ] && [ "$DEN_VERDICT_VALID" = 1 ] && [ "$DEN_VERDICT_IDLE" = idle ] && [ "$DEN_VERDICT_VM_REBOOT" = 1 ]; then
+        printf '[%s] VM reboot required and all panes idle; running den vm restart\n' "$(den_now)" >>"$log"
+        vm_rc=0
+        DEN_UI=plain DEN_STATE_DIR="$DEN_STATE_DIR" DEN_CONFIG="$DEN_CONFIG" \
+          "$DEN_ROOT/bin/den" vm restart </dev/null >>"$log" 2>&1 || vm_rc=$?
+        if [ "$vm_rc" -eq 0 ]; then
+          vm_status="restarted"
+        else
+          vm_status="restart-failed"
+          step_fail="${step_fail:+$step_fail, }vm restart"
+        fi
+      elif [ "$DEN_VERDICT_VALID" = 1 ] && [ "$DEN_VERDICT_VM_REBOOT" = 1 ]; then
+        vm_status="reboot-pending"
+      fi
+    fi
+  else
+    if [ ! -r "$rex_script" ]; then
+      rex_status="failed: missing vm/rex-idle-restart.sh"
+      step_fail="${step_fail:+$step_fail, }rex-idle-restart"
+    else
+      rex_rc=0
+      rex_out=$(DEN_NIGHTLY_LOG="$log" bash "$rex_script" 2>>"$log") || rex_rc=$?
+      den_nightly_parse_verdict "$rex_rc" "$rex_out"
+      rex_status=$DEN_VERDICT_REX_STATUS
+      if [ -n "$DEN_VERDICT_STEP_FAIL" ]; then
+        step_fail="${step_fail:+$step_fail, }$DEN_VERDICT_STEP_FAIL"
+      fi
+      printf '[%s] local rex-idle-restart: verdict=%s summary=%s\n' "$(den_now)" "${DEN_VERDICT_LINE:-empty}" "$rex_status" >>"$log"
+      if [ "$rex_rc" -eq 0 ] && [ "$DEN_VERDICT_VALID" = 1 ] && [ "$DEN_VERDICT_IDLE" = idle ] && [ "$DEN_VERDICT_VM_REBOOT" = 1 ]; then
+        if sudo -n true >/dev/null 2>&1; then
+          printf '[%s] reboot required and all panes idle; running sudo -n systemctl reboot\n' "$(den_now)" >>"$log"
+          vm_rc=0
+          sudo -n systemctl reboot </dev/null >>"$log" 2>&1 || vm_rc=$?
+          if [ "$vm_rc" -eq 0 ]; then
+            vm_status="restarted"
+          else
+            vm_status="restart-failed"
+            step_fail="${step_fail:+$step_fail, }systemctl reboot"
+          fi
+        else
+          printf '[%s] reboot pending (no passwordless sudo)\n' "$(den_now)" >>"$log"
+          vm_status="reboot-pending"
+        fi
+      elif [ "$DEN_VERDICT_VALID" = 1 ] && [ "$DEN_VERDICT_VM_REBOOT" = 1 ]; then
+        vm_status="reboot-pending"
+      fi
     fi
   fi
 
@@ -1077,7 +1138,8 @@ EOF
   den_nightly_state_write "$started" "$seconds" "$pulled" "$failed_list" "$rex_status" "$vm_status"
   printf '[%s] === den nightly finished in %ss ===\n' "$(den_now)" "$seconds" >>"$log"
 
-  # (e) Notify on any failed phase or step (no secrets).
+  # (e) Notify on any failed phase or step (no secrets). No osascript on Linux:
+  # failures are logged and surfaced by the `den` dashboard.
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     notify_parts="${notify_parts:+$notify_parts, }$p"
@@ -1089,10 +1151,12 @@ EOF
   fi
   if [ -n "$notify_parts" ]; then
     msg="Failed: $notify_parts. See ~/.local/state/den/nightly.log"
-    esc_msg=$(printf '%s' "$msg" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-    if command -v osascript >/dev/null 2>&1; then
+    if [ "$host_os" = macos ] && command -v osascript >/dev/null 2>&1; then
+      esc_msg=$(printf '%s' "$msg" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
       osascript -e "display notification \"$esc_msg\" with title \"den nightly\"" >/dev/null 2>&1 || true
       printf '[%s] notified: %s\n' "$(den_now)" "$msg" >>"$log"
+    else
+      printf '[%s] nightly failed: %s\n' "$(den_now)" "$msg" >>"$log"
     fi
     exit 1
   fi

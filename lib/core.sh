@@ -70,6 +70,26 @@ den_os() {
   esac
 }
 
+# den_is_ec2: true on an Amazon EC2 Linux host (DEN_DMI_SYS_VENDOR overrides
+# the DMI path for tests).
+den_is_ec2() {
+  local dmi=${DEN_DMI_SYS_VENDOR:-/sys/class/dmi/id/sys_vendor} vendor=""
+  [ "$(den_os)" = linux ] || return 1
+  [ -r "$dmi" ] || return 1
+  IFS= read -r vendor <"$dmi" || vendor=""
+  [ "$vendor" = "Amazon EC2" ]
+}
+
+# den_nightly_local_enabled: true when a Linux host runs `den nightly` locally
+# (Amazon EC2, or explicit DEN_NIGHTLY_LOCAL=1 override).
+den_nightly_local_enabled() {
+  [ "$(den_os)" = linux ] || return 1
+  if [ "${DEN_NIGHTLY_LOCAL:-0}" = 1 ]; then
+    return 0
+  fi
+  den_is_ec2
+}
+
 den_is_tty() {
   if [ -t 0 ] && [ -t 1 ]; then
     return 0
