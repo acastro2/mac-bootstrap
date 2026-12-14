@@ -100,6 +100,7 @@ Then every phase runs unattended. Each one ends **done**, **skipped** (with the 
 | `den clean [--dry-run] [--host-drift] [--yes]` | Remove only what den installed. `--host-drift` lists undeclared Homebrew leaves. It shows the plan and asks you to type `clean`. `--yes` skips that for den's own installs, never with `--host-drift`. |
 | `den sessions export` / `import <file>` | Move agent chats to a new Mac. Import takes a snapshot first and never leaves you half-restored. |
 | `den update` | `git pull --ff-only`, then `den up`. |
+| `den nightly` | Mac only: unattended 04:00 pull, Homebrew upgrade, `den up`, and idle-only Rex or VM restart. |
 
 ![den phases: every phase, its toggle, what it needs, and what it does](docs/den/img/den-phases.png)
 
@@ -149,6 +150,33 @@ A login agent, `io.mac-bootstrap.vm-up`, keeps the VM side working with nothing 
 | A Node upgrade breaks the browse link, or the Rex server, Docker or vault sync stops | within 5 minutes | `vm/guest-heal.sh` repairs it inside the VM. |
 
 `den vm down` is how you keep the VM off, because it turns the login agents off first. Logs: `den vm logs`.
+
+## Staying current
+
+A macOS launchd agent (`io.mac-bootstrap.nightly`, installed by `lib/phases/80-nightly.sh`) runs `den nightly` at 04:00 every night, or when the Mac wakes from sleep. It keeps the Mac and the VM updated without killing live agent work.
+
+```mermaid
+flowchart LR
+  A[04:00 launchd: den nightly] --> B[git pull --ff-only<br/>default branch + clean tree only]
+  B --> C[DEN_BREW_UPGRADE=1 den up<br/>brew update + brew bundle --upgrade<br/>Mac and VM]
+  C --> D[Guest idle check<br/>vm/rex-idle-restart.sh]
+  D -->|pending + every pane idle| E[Restart rex.service<br/>or den vm restart on reboot-required]
+  D -->|any pane busy| F[Wait for next night]
+  D -->|nothing pending| G[No restart]
+  E & F & G --> H[Write last-nightly.json]
+  H -->|any failure| I[One macOS notification<br/>no secrets]
+```
+
+**What never happens on its own:**
+
+- Never restarts the Rex server or the VM while any terminal pane is busy. A pane is idle only when `program_status` reports `idle` (or has no record) and the foreground process is a shell (`zsh`, `bash`, `sh`) or a resumable agent (`claude`, `opencode`) that reported `idle`. Any other foreground command (a build, server, `ssh`, `tail`, `vim`) or any non-idle status marks the pane busy, and the restart waits for the next night.
+- Never pulls when the checkout is on a feature branch or has uncommitted changes.
+- Never prompts for sudo or 1Password (runs with `DEN_UI=plain` and no TTY; phases that need secrets skip when 1Password does not answer).
+- Never runs `den vm backup` (backups stay manual).
+
+**How to turn it off:** set `DEN_NIGHTLY=0` in `~/.config/den/local.env` (or `config.env`) and run `den up --only=nightly`. That unloads `io.mac-bootstrap.nightly` and removes `~/Library/LaunchAgents/io.mac-bootstrap.nightly.plist`.
+
+**Logs and status:** full output goes to `~/.local/state/den/nightly.log`. The last run summary lives in `~/.local/state/den/last-nightly.json`, and `den` shows one status line for it on the dashboard. Check idle state manually inside the VM with `bash vm/rex-idle-restart.sh --check`.
 
 ## Rex inside the den
 
@@ -226,6 +254,7 @@ den never enables Developer Tools mode, never calls `tccutil`, and never edits t
 | `DEN_OPENCODE_WEB` | the OpenCode web UI on the tailnet |
 | `DEN_VM` | the agent VM and its login agent |
 | `DEN_BROWSE_TUNNEL` | VM agents driving the Mac browser |
+| `DEN_NIGHTLY` | the 04:00 macOS LaunchAgent for `den nightly` (`0` unloads it) |
 
 To fork it: change `GIT_NAME`, `GIT_EMAIL`, `OP_VAULT`, the repo URLs and the toggles, create your own `den` Document, then run the one-liner with `REPO_URL` pointing at your fork.
 

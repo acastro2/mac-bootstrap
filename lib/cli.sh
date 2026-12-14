@@ -890,7 +890,210 @@ den_cmd_update() {
   den_cmd_up "$@"
 }
 
+# ── nightly ───────────────────────────────────────────────────────────
+
+den_nightly_state_write() { # started seconds pulled failed_list rex vm
+  local started=$1 seconds=$2 pulled=$3 failed_list=$4 rex=$5 vm=$6
+  local tmp="$DEN_STATE_DIR/.last-nightly.json.$$" target="$DEN_STATE_DIR/last-nightly.json"
+  local p="" first=1
+  den_state_dir_init
+  {
+    printf '{"version":1,"started":"%s","seconds":%s,"pulled":"%s","failed_phases":[' \
+      "$(den_json_escape "$started")" \
+      "$seconds" \
+      "$(den_json_escape "$pulled")"
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      if [ "$first" = 0 ]; then
+        printf ','
+      fi
+      printf '"%s"' "$(den_json_escape "$p")"
+      first=0
+    done <<EOF
+$failed_list
+EOF
+    printf '],"rex":"%s","vm":"%s"}\n' \
+      "$(den_json_escape "$rex")" \
+      "$(den_json_escape "$vm")"
+  } >"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$target"
+}
+
+den_cmd_nightly() {
+  if [ $# -gt 0 ]; then
+    den_die "den nightly takes no arguments"
+  fi
+  if [ "$(den_os)" != macos ]; then
+    den_die "den nightly runs only on macOS"
+  fi
+  den_config_load
+  den_state_dir_init
+
+  local log="$DEN_STATE_DIR/nightly.log"
+  local started t0 t1 seconds pulled="" rex_status="skipped" vm_status="ok"
+  local failed_list="" step_fail="" rc=0
+  local branch="" base="" default_branch="" dirty=""
+  local vm=${AGENT_VM:-} rex_out="" rex_rc=0 vm_rc=0
+  local notify_parts="" p="" msg="" esc_msg=""
+
+  started=$(den_now)
+  t0=$(date +%s)
+  printf '\n[%s] === den nightly started ===\n' "$started" >>"$log"
+
+  # (a) git pull --ff-only only on the default branch with a clean tree.
+  if [ ! -d "$DEN_ROOT/.git" ] && [ ! -f "$DEN_ROOT/.git" ]; then
+    pulled="skipped: not a git repo"
+  else
+    base=$(git -C "$DEN_ROOT" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null) || base=""
+    base=${base:-origin/main}
+    default_branch=${base#origin/}
+    branch=$(git -C "$DEN_ROOT" symbolic-ref --short -q HEAD 2>/dev/null) || branch=""
+    if [ -z "$branch" ]; then
+      pulled="skipped: detached HEAD"
+    elif [ "$branch" != "$default_branch" ]; then
+      pulled="skipped: on branch $branch, not $default_branch"
+    else
+      dirty=$(git -C "$DEN_ROOT" status --porcelain 2>/dev/null) || dirty="error"
+      if [ -n "$dirty" ]; then
+        pulled="skipped: dirty working tree"
+      elif git -C "$DEN_ROOT" pull --ff-only >>"$log" 2>&1; then
+        pulled="ok"
+      else
+        pulled="failed"
+        step_fail="${step_fail:+$step_fail, }git pull"
+      fi
+    fi
+  fi
+  printf '[%s] pull: %s\n' "$(den_now)" "$pulled" >>"$log"
+
+  # (b) DEN_BREW_UPGRADE=1 den up (non-tty, plain UI).
+  rc=0
+  DEN_BREW_UPGRADE=1 DEN_UI=plain DEN_STATE_DIR="$DEN_STATE_DIR" \
+    DEN_PHASE_DIR="$DEN_PHASE_DIR" DEN_CONFIG="$DEN_CONFIG" \
+    "$DEN_ROOT/bin/den" up </dev/null >>"$log" 2>&1 || rc=$?
+  if [ -f "$DEN_STATE_DIR/last-run.json" ]; then
+    failed_list=$(grep -o '"phase":"[^"]*","status":"failed"' "$DEN_STATE_DIR/last-run.json" 2>/dev/null |
+      sed -e 's/^"phase":"//' -e 's/","status".*$//') || failed_list=""
+  fi
+  if [ "$rc" -ne 0 ] && [ -z "$failed_list" ]; then
+    step_fail="${step_fail:+$step_fail, }den up (exit $rc)"
+  fi
+  printf '[%s] den up: exit=%s\n' "$(den_now)" "$rc" >>"$log"
+
+  # (c) Guest Rex idle check / restart, and VM reboot when idle.
+  if ! den_toggle_on DEN_VM || [ -z "$vm" ]; then
+    rex_status="skipped: DEN_VM off"
+  elif ! command -v limactl >/dev/null 2>&1; then
+    rex_status="skipped: limactl missing"
+  elif [ ! -r "$DEN_ROOT/vm/rex-idle-restart.sh" ]; then
+    rex_status="failed: missing vm/rex-idle-restart.sh"
+    step_fail="${step_fail:+$step_fail, }rex-idle-restart"
+  else
+    rex_rc=0
+    rex_out=$(den_vm_to 60 limactl shell "$vm" -- bash -c "${DEN_GUEST_ENV}bash -s" \
+      <"$DEN_ROOT/vm/rex-idle-restart.sh" 2>>"$log") || rex_rc=$?
+    rex_out=$(printf '%s\n' "$rex_out" | awk 'NF { line = $0 } END { print line }')
+    if [ "$rex_rc" -ne 0 ]; then
+      rex_status="failed (exit $rex_rc)"
+      step_fail="${step_fail:+$step_fail, }rex-idle-restart"
+    elif [ -z "$rex_out" ]; then
+      rex_status="unknown"
+    else
+      rex_status=$rex_out
+    fi
+    printf '[%s] guest rex-idle-restart: %s\n' "$(den_now)" "$rex_status" >>"$log"
+    case $rex_status in
+      *idle*vm-reboot-required*|*vm-reboot-required*idle*)
+        printf '[%s] VM reboot required and all panes idle; running den vm restart\n' "$(den_now)" >>"$log"
+        vm_rc=0
+        DEN_UI=plain DEN_STATE_DIR="$DEN_STATE_DIR" DEN_CONFIG="$DEN_CONFIG" \
+          "$DEN_ROOT/bin/den" vm restart </dev/null >>"$log" 2>&1 || vm_rc=$?
+        if [ "$vm_rc" -eq 0 ]; then
+          vm_status="restarted"
+        else
+          vm_status="restart-failed"
+          step_fail="${step_fail:+$step_fail, }vm restart"
+        fi
+        ;;
+      *vm-reboot-required*)
+        vm_status="reboot-pending"
+        ;;
+    esac
+  fi
+
+  # (d) Write last-nightly.json.
+  t1=$(date +%s)
+  seconds=$((t1 - t0))
+  if [ "$seconds" -lt 0 ]; then
+    seconds=0
+  fi
+  den_nightly_state_write "$started" "$seconds" "$pulled" "$failed_list" "$rex_status" "$vm_status"
+  printf '[%s] === den nightly finished in %ss ===\n' "$(den_now)" "$seconds" >>"$log"
+
+  # (e) Notify on any failed phase or step (no secrets).
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    notify_parts="${notify_parts:+$notify_parts, }$p"
+  done <<EOF
+$failed_list
+EOF
+  if [ -n "$step_fail" ]; then
+    notify_parts="${notify_parts:+$notify_parts; }$step_fail"
+  fi
+  if [ -n "$notify_parts" ]; then
+    msg="Failed: $notify_parts. See ~/.local/state/den/nightly.log"
+    esc_msg=$(printf '%s' "$msg" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    if command -v osascript >/dev/null 2>&1; then
+      osascript -e "display notification \"$esc_msg\" with title \"den nightly\"" >/dev/null 2>&1 || true
+      printf '[%s] notified: %s\n' "$(den_now)" "$msg" >>"$log"
+    fi
+    exit 1
+  fi
+  exit 0
+}
+
 # ── dashboard ─────────────────────────────────────────────────────────
+
+den_dashboard_nightly() {
+  local file="$DEN_STATE_DIR/last-nightly.json"
+  local started="" rex="" vm="" pulled="" failed_arr="" fail_n=0 pending="" status_text="ok"
+  [ -f "$file" ] || return 0
+  started=$(sed -n 's/.*"started":"\([^"]*\)".*/\1/p' "$file" | head -n 1)
+  pulled=$(sed -n 's/.*"pulled":"\([^"]*\)".*/\1/p' "$file" | head -n 1)
+  rex=$(sed -n 's/.*"rex":"\([^"]*\)".*/\1/p' "$file" | head -n 1)
+  vm=$(sed -n 's/.*"vm":"\([^"]*\)".*/\1/p' "$file" | head -n 1)
+  failed_arr=$(sed -n 's/.*"failed_phases":\[\([^]]*\)\].*/\1/p' "$file" | head -n 1)
+  if [ -n "$failed_arr" ]; then
+    fail_n=$(printf '%s\n' "$failed_arr" | grep -o '"[^"]*"' | wc -l | tr -d ' ') || fail_n=0
+  fi
+  if [ "$pulled" = failed ]; then
+    fail_n=$((fail_n + 1))
+  fi
+  case $rex in
+    failed*) fail_n=$((fail_n + 1)) ;;
+    busy:*) pending="${pending:+$pending; }rex $rex" ;;
+  esac
+  case $vm in
+    restart-failed) fail_n=$((fail_n + 1)) ;;
+    reboot-pending) pending="${pending:+$pending; }vm reboot pending" ;;
+  esac
+  if [ "$fail_n" -gt 0 ]; then
+    status_text="$fail_n failed"
+  fi
+  if [ -n "$pending" ]; then
+    status_text="$status_text ($pending)"
+  elif [ -n "$rex" ] && [ "$rex" != "none pending" ]; then
+    status_text="$status_text (rex: $rex)"
+  else
+    status_text="$status_text (nothing pending)"
+  fi
+  if [ "$fail_n" -gt 0 ]; then
+    ui_warn "nightly: ${started:-unknown} — $status_text"
+  else
+    ui_info "nightly: ${started:-unknown} — $status_text"
+  fi
+}
 
 # den_dashboard_now: live state on the Mac: the VM, the browse relay, and the
 # tunnel from the VM back to the relay. Read-only; each check has a timeout.
@@ -940,6 +1143,7 @@ den_cmd_dashboard() {
   ui_banner
   den_config_load
   den_dashboard_now
+  den_dashboard_nightly
   if [ ! -f "$file" ]; then
     ui_info "no run recorded yet"
     ui_info "start: den up    phases: den phases    health: den doctor"

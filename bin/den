@@ -101,6 +101,7 @@ Usage:
   den pair [--stop|--status]
                             phone pair link for the VM's OpenCode (Wi-Fi, on demand)
   den update                git pull --ff-only, then den up
+  den nightly               unattended nightly pull, brew upgrade, den up, idle restart (Mac)
   den help [cmd]            this help, or help for one command
   den --version             version
 
@@ -238,6 +239,17 @@ den update
 
 git -C <repo> pull --ff-only, then den up. Stops before phases if the pull
 fails.
+EOF
+      ;;
+    nightly)
+      cat <<'EOF'
+den nightly
+
+Mac only. Run by the 04:00 launchd agent (io.mac-bootstrap.nightly):
+pulls the default branch when clean, runs DEN_BREW_UPGRADE=1 den up, restarts
+the VM Rex server (or the VM on /var/run/reboot-required) only when every Rex
+terminal pane is idle, writes ~/.local/state/den/last-nightly.json, and posts
+one macOS notification on any failure. Log: ~/.local/state/den/nightly.log.
 EOF
       ;;
     *)
