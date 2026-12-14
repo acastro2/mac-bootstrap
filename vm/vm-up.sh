@@ -418,8 +418,8 @@ open_bridge() {
 # forwarding, no public ports, no credential files copied. With no marker
 # this loop only tests for the file every 10 s and writes nothing.
 ec2_watch_loop() {
-  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" sleep_pid="" off size line rc
-  trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
+  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line
+  trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${marker_pid:-}" ] && kill "$marker_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
   rm -f "$fifo"
   mkfifo "$fifo" 2>/dev/null || { log "ec2: mkfifo failed"; return 1; }
   while [ -f "$EC2_MARKER" ]; do
@@ -439,26 +439,31 @@ ec2_watch_loop() {
       >"$fifo" 2>/dev/null &
     ssh_pid=$!
     exec 3<"$fifo"
-    while :; do
-      line=""
-      if IFS= read -r -t 2 line <&3; then
-        [ -f "$EC2_MARKER" ] || break
-        [ -n "$line" ] || continue
-        open_line "$line" "$EC2_SSH" || true
-        off=$((off + $(printf '%s' "$line" | wc -c | tr -d ' ') + 1))
-        state_set ec2-bridge.offset "$off"
-      else
-        rc=$?
-        # Bash 3.2 returns 1 both on a timeout and at EOF; a live ssh child
-        # tells a slow stream apart from a closed one without spinning.
-        [ -f "$EC2_MARKER" ] || break
-        if [ "$rc" -eq 1 ] || [ "$rc" -gt 128 ]; then
-          kill -0 "$ssh_pid" 2>/dev/null || break
-          continue
-        fi
-        break
-      fi
+    # Blocking read keeps a request split by a stall whole; Bash 3.2's -t
+    # discards the prefix. A sleeping child ends that read when the marker
+    # goes away, so opt-out does not hang or leave children behind.
+    (
+      sp=""
+      trap 'kill "${sp:-}" 2>/dev/null || true; exit 0' TERM INT
+      while [ -f "$EC2_MARKER" ]; do
+        sleep 1 &
+        sp=$!
+        wait "$sp" 2>/dev/null || true
+        sp=""
+      done
+      kill "$ssh_pid" 2>/dev/null || true
+    ) &
+    marker_pid=$!
+    while IFS= read -r line <&3; do
+      [ -f "$EC2_MARKER" ] || break
+      [ -n "$line" ] || continue
+      open_line "$line" "$EC2_SSH" || true
+      off=$((off + $(printf '%s' "$line" | wc -c | tr -d ' ') + 1))
+      state_set ec2-bridge.offset "$off"
     done
+    kill "$marker_pid" 2>/dev/null || true
+    wait "$marker_pid" 2>/dev/null || true
+    marker_pid=""
     exec 3<&-
     kill "$ssh_pid" 2>/dev/null || true
     wait "$ssh_pid" 2>/dev/null || true
