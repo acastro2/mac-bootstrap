@@ -126,7 +126,10 @@ without deleting its files. Then it runs `vm/ec2-provision.sh` over
 2. Installs Docker Engine from Docker's apt repository (best effort).
 3. Creates the `code .` request inbox at `~/.local/state/vm-open/requests`
    and a `code` helper for shells without the VS Code CLI.
-4. Installs and enables the independent `den-ec2-idle.timer` on EC2, with the
+4. When the browse CLI is installed, installs and enables the user
+   `browse-relay.service` (`127.0.0.1:19988`). Browser pairing stays in the
+   user's home, so a persistent home volume keeps it across reboot and rebuild.
+5. Installs and enables the independent `den-ec2-idle.timer` on EC2, with the
    host identity record and opt-in marker in `/etc/den-ec2`.
 
 Safety boundary: the EC2 setup never writes privilege policy rules (no
@@ -146,7 +149,7 @@ file every 10 seconds: no ssh call, no log line and no state file is written.
 | Parity feature | How |
 | --- | --- |
 | `code .` from EC2 | EC2 writes an absolute path to `~/.local/state/vm-open/requests`; the Mac validates it, limits the rate, logs it, and opens VS Code Remote-SSH with `vscode-remote://ssh-remote+den-ec2<path>` |
-| Paired browser | Local forward tunnel: `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988 den-ec2` makes the Mac browser reach the EC2 browse relay on loopback 19988. When the marker is enabled, `vm-up.sh` stops a local `browse serve` listener so the forward can bind, and `ensure_relay` does not restart it. Den does not copy the Mac relay token or any raw credential to EC2; authenticate browse on EC2 separately |
+| Paired browser | Local forward tunnel: `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988 den-ec2` makes the Mac browser reach the EC2 browse relay on loopback 19988. When the marker is enabled, `vm-up.sh` stops a local `browse serve` listener so the forward can bind, and `ensure_relay` does not restart it. `--provision` installs `browse-relay.service` on EC2; pair the browser on EC2 once, and its state persists on the persistent home volume. Den does not copy the Mac relay token or any raw credential to EC2 |
 | Rex SSH | Rex connects with `ssh://den-ec2`. `--provision` tries `rex server install ssh://den-ec2 --label ec2 --yes`; if the CLI is absent, add the remote host by hand |
 
 `den vm down ec2` disables the marker first. `vm/vm-up.sh` owns its bridge
@@ -269,7 +272,8 @@ no active work, and `stop` only after the clock expires. Do not run
 | --- | --- |
 | `lib/ec2.sh` | Link config as data, checks, `den vm ... ec2` commands, Lima AWS CLI calls |
 | `lib/vm.sh` | Routes `den vm <sub> ec2` to `lib/ec2.sh`; Lima paths unchanged |
-| `vm/ec2-provision.sh` | Opt-in guest setup on EC2; Docker, code inbox, idle timer; no privilege/kernel/credential copy |
+| `vm/ec2-provision.sh` | Opt-in guest setup on EC2; Docker, code inbox, browse relay, idle timer; no privilege/kernel/credential copy |
+| `vm/browse-relay.service` | EC2 user service running `browse serve` on loopback 19988 |
 | `vm/ec2-bridge.sh` | Enables/disables/shows the Mac bridge marker for `vm-up.sh`; no PID-file kills |
 | `vm/vm-up.sh` | Runs opt-in EC2 code inbox and browse local forward loops; idle when opted out |
 | `vm/ec2-idle.sh` | Decision rule, precise activity detection, boot reset, identity guard, dry check, guarded poweroff |

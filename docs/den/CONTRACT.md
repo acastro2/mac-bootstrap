@@ -395,7 +395,8 @@ SSH agent and opens no public ports.
   `ssh -o ForwardAgent=no den-ec2`.
 - **Opt-in guest setup:** `den vm up ec2 --provision` streams the checkout and
   runs `vm/ec2-provision.sh`. It installs Docker Engine (best effort), the
-  `code .` inbox and the idle timer, and verifies EC2 identity. It never writes
+  `code .` inbox, the user `browse-relay.service` (when the browse CLI is
+  present) and the idle timer, and verifies EC2 identity. It never writes
   privilege policy rules such as `/etc/sudoers.d`, never installs kernel
   packages, modules or zram, and never copies Mac keys, API keys, tokens, AWS
   credentials or any raw credential file onto EC2. `--bridge` writes

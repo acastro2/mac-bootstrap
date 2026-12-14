@@ -6,8 +6,8 @@
 # Safety boundary:
 #   - verifies EC2 host identity with IMDSv2 (instance-id) and matches the
 #     expected id passed by the Mac when present,
-#   - installs only Docker Engine (best effort), the code . inbox and the
-#     independent den-ec2-idle timer,
+#   - installs only Docker Engine (best effort), the code . inbox, the browse
+#     relay user service and the independent den-ec2-idle timer,
 #   - never writes privilege policy rules, never installs kernel images or
 #     extra modules, never configures swap devices, and never copies Mac keys,
 #     credentials or tokens to EC2.
@@ -46,6 +46,7 @@ say "host identity: $iid"
 sudo -n true 2>/dev/null || die "passwordless sudo must already exist for the EC2 login user"
 user_name=$(id -un)
 [ "$user_name" != root ] || die "run as the login user, not root"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 REPO_DIR=${DEN_GUEST_DIR:-$HOME/.local/share/den}
 case $REPO_DIR in /*) ;; *) REPO_DIR=$HOME/$REPO_DIR ;; esac
@@ -111,7 +112,25 @@ WRAP
   chmod 755 "$HOME/.local/bin/code"
 fi
 
-# 3. Independent idle-stop timer, guarded by the host identity record.
+# 3. Browse relay user service. The Mac browser reaches this relay through the
+#    SSH local forward when the EC2 bridge is enabled. Pairing state stays in
+#    the user's home (and therefore on the persistent data volume), not copied
+#    from the Mac by this script.
+if [ -x "$HOME/.local/bin/browse" ] || command -v browse >/dev/null 2>&1; then
+  mkdir -p "$HOME/.config/systemd/user"
+  install -m 0644 "$REPO_DIR/vm/browse-relay.service" "$HOME/.config/systemd/user/browse-relay.service"
+  sudo -n loginctl enable-linger "$user_name" >/dev/null 2>&1 || true
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if systemctl --user enable --now browse-relay.service >/dev/null 2>&1; then
+    say "browse relay: $(systemctl --user is-active browse-relay.service 2>/dev/null || true) on 127.0.0.1:19988"
+  else
+    say "browse relay service did not start; check: systemctl --user status browse-relay.service"
+  fi
+else
+  say "browse CLI missing; skipped browse-relay.service (install @opencode/browse, then run den vm up ec2 --provision again)"
+fi
+
+# 4. Independent idle-stop timer, guarded by the host identity record.
 say "installing den-ec2-idle timer (opt-in marker for $iid)"
 sudo install -d -m 0755 /etc/den-ec2 /usr/local/lib/den
 printf '%s\n' "$iid" | sudo tee /etc/den-ec2/instance-id >/dev/null
