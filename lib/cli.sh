@@ -873,6 +873,20 @@ den_cmd_update() {
     exit 1
   fi
   ui_ok "repo updated"
+  # A pull on a feature branch updates only that branch: say so, or a whole
+  # den up runs old code and looks healthy (seen 2026-12-14 on an open PR branch).
+  local branch base behind
+  branch=$(git -C "$DEN_ROOT" symbolic-ref --short -q HEAD 2>/dev/null) || branch=""
+  base=$(git -C "$DEN_ROOT" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null) || base=""
+  base=${base:-origin/main}
+  if [ -n "$branch" ] && [ "$branch" != "${base#origin/}" ]; then
+    behind=$(git -C "$DEN_ROOT" rev-list --count "HEAD..$base" 2>/dev/null) || behind=""
+    if [ -n "$behind" ] && [ "$behind" -gt 0 ]; then
+      ui_warn "on branch $branch, not ${base#origin/}: $base has $behind commit(s) this run will not use (fix: git -C $DEN_ROOT switch ${base#origin/}, then den update)"
+    else
+      ui_info "on branch $branch, not ${base#origin/}"
+    fi
+  fi
   den_cmd_up "$@"
 }
 
