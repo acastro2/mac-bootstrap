@@ -124,13 +124,11 @@ den_render_secret_files() {
   mkdir -p "$dir"
   chmod 700 "$dir"
   # Do not delete stale files in $dir; keep rendering additive and simple.
+  # Filter in jq (\A...\z rejects embedded/trailing newlines) so keys never split in read.
   while IFS= read -r key; do
-    case $key in
-      ''|*[!A-Za-z0-9_]*)
-        ui_warn "secrets: skipping env key with an invalid name: $key"
-        continue
-        ;;
-    esac
+    ui_warn "secrets: skipping env key with an invalid name: $key"
+  done < <(jq -r '.env | keys[] | select(test("\\A[A-Za-z0-9_]+\\z") | not) | @json' "$file")
+  while IFS= read -r key; do
     tmp="$dir/$key.tmp.$$.den"
     if ! jq -j --arg k "$key" '.env[$k]' "$file" >"$tmp"; then
       rm -f "$tmp"
@@ -140,7 +138,7 @@ den_render_secret_files() {
     mv "$tmp" "$dir/$key"
     chmod 600 "$dir/$key"
     written=$((written + 1))
-  done < <(jq -r '.env | keys[]' "$file")
+  done < <(jq -r '.env | keys[] | select(test("\\A[A-Za-z0-9_]+\\z"))' "$file")
   ui_ok "wrote $written secret files to $dir"
 }
 
