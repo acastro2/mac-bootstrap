@@ -57,6 +57,21 @@ den_git_acastro2_helper() {
   ui_step "git pushes to github.com/acastro2 use the acastro2 account"
 }
 
+# gh alias co -> pr checkout, when gh is available and the alias differs.
+den_git_gh_alias() {
+  if ! command -v gh >/dev/null 2>&1; then
+    return 0
+  fi
+  if gh alias list 2>/dev/null | grep -qE '^co:[[:space:]]*pr checkout$'; then
+    return 0
+  fi
+  if gh alias set co 'pr checkout' >/dev/null 2>&1; then
+    ui_step "gh alias co = pr checkout"
+  else
+    ui_warn "could not set gh alias co; run: gh alias set co 'pr checkout'"
+  fi
+}
+
 phase_git() {
   if ! command -v git >/dev/null 2>&1; then
     den_skip "git is not installed" "brew install git, then run den up --only=git"
@@ -65,6 +80,7 @@ phase_git() {
   den_git_default pull.rebase true
   den_git_default rerere.enabled true
   den_git_acastro2_helper
+  den_git_gh_alias
   if [ -z "${GIT_NAME:-}" ] && [ -z "${GIT_EMAIL:-}" ]; then
     ui_info "GIT_NAME and GIT_EMAIL are not set; keeping the current identity"
   else

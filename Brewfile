@@ -21,6 +21,9 @@ brew "gum"             # den's UI
 brew "uv"              # scribe's Python tools
 brew "ffmpeg"          # scribe audio
 
+# ── Mac: AWS Session Manager plugin ──────────────────────────────────
+cask "session-manager-plugin"
+
 # ── Mac: the VM host and the shell/text tools ─────────────────────────
 brew "lima"            # VM for coding agents; sized by the vm phase from this Mac
 brew "restic"          # encrypted copy of the VM (den vm backup)

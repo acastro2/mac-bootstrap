@@ -26,6 +26,12 @@ cortex|script|.local/bin/cortex||.local/bin/cortex
 tgrep|script|.local/bin/tgrep||.local/bin/tgrep
 playwright|uv|.local/bin/playwright|playwright|.local/bin/playwright .local/share/uv/tools/playwright
 browser-use|uv|.local/bin/browser-use|browser-use|.local/bin/browser-use .local/share/uv/tools/browser-use
+unity-gateway|uv|.local/bin/ug|unity-gateway|.local/bin/ucode .local/bin/ug .local/share/uv/tools/unity-gateway
+pants|script|.local/bin/pants||.local/bin/pants
+session-manager-plugin|script|.local/bin/session-manager-plugin||.local/bin/session-manager-plugin
+bt|script|.local/bin/bt||.local/bin/bt
+oc-watchdog|script|.local/bin/oc-watchdog||.local/bin/oc-watchdog
+vm-disk-cleanup|script|.local/bin/vm-disk-cleanup||.local/bin/vm-disk-cleanup
 EOF
       ;;
   esac
