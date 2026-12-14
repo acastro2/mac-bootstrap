@@ -378,7 +378,8 @@ open_line() {
 }
 
 open_bridge() {
-  local off line size
+  local off line size sleep_pid=""
+  trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
     if [ "$(vm_status)" = Running ] && [ -f "$SSH_CFG" ]; then
       if [ ! -f "$STATE/bridge.offset" ]; then
@@ -400,7 +401,10 @@ open_bridge() {
       done < <(ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
         -F "$SSH_CFG" "lima-$VM" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" 2>/dev/null)
     fi
-    sleep 10
+    sleep 10 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
   done
 }
 
@@ -609,8 +613,16 @@ if [ -n "${VM_UP_ONCE:-}" ]; then
   if [ "$TUNNEL" = 1 ]; then
     ensure_relay || true
     if [ -x "$REX_CLI" ]; then
-      tunnel_session && tunnel_reap &&
-        "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT"
+      if tunnel_session && tunnel_reap; then
+        FORWARD_PID=
+        trap '[ -n "${FORWARD_PID:-}" ] && kill "$FORWARD_PID" 2>/dev/null || true' EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT" &
+        FORWARD_PID=$!
+        wait "$FORWARD_PID" 2>/dev/null || true
+        FORWARD_PID=
+      fi
     else
       log "Rex CLI not found at $REX_CLI; the tunnel is not up"
     fi
@@ -618,8 +630,10 @@ if [ -n "${VM_UP_ONCE:-}" ]; then
   exit 0
 fi
 
+FORWARD_PID=
 cleanup() {
   local pids epid
+  [ -n "${FORWARD_PID:-}" ] && kill "$FORWARD_PID" 2>/dev/null || true
   epid=$(state_get events.pid)
   [ -n "$epid" ] && kill "$epid" 2>/dev/null || true
   pids=$(jobs -p)
@@ -646,7 +660,10 @@ if [ "$TUNNEL" = 1 ]; then
   fi
   log "tunnel: vm 127.0.0.1:$PORT -> Mac 127.0.0.1:$PORT"
   if tunnel_session && tunnel_reap; then
-    "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT"
+    "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT" &
+    FORWARD_PID=$!
+    wait "$FORWARD_PID" 2>/dev/null || true
+    FORWARD_PID=
   fi
   log "forward exited"
 else
