@@ -45,6 +45,9 @@ DEN_PROBE_GH=""
 DEN_SUDO_KEEPALIVE_PID=""
 DEN_LANE_PID=""
 DEN_LANE_RESULTS_FILE=""
+DEN_LOCK_DIR=""
+DEN_LOCK_HOLDER=""
+export DEN_LOCK_HOLDER
 
 den_die() {
   ui_err "$*"
@@ -302,9 +305,70 @@ den_lane_stop() {
   fi
 }
 
+den_lock_acquire() { # owner (e.g. "up" or "nightly")
+  local owner=${1:-den} lockdir="$DEN_STATE_DIR/run.lock" holder_pid="" holder_owner=""
+  DEN_LOCK_HOLDER=""
+  den_state_dir_init
+  # Re-entrant: `den nightly` invokes `den up` while holding the lock.
+  if [ -n "${DEN_LOCK_HELD:-}" ] && [ -f "$lockdir/pid" ]; then
+    holder_pid=$(cat "$lockdir/pid" 2>/dev/null) || holder_pid=""
+    if [ "$holder_pid" = "$DEN_LOCK_HELD" ] && kill -0 "$holder_pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if mkdir "$lockdir" 2>/dev/null; then
+    printf '%s\n' "$$" >"$lockdir/pid"
+    printf '%s\n' "$owner" >"$lockdir/owner"
+    DEN_LOCK_DIR=$lockdir
+    DEN_LOCK_HELD=$$
+    export DEN_LOCK_HELD
+    return 0
+  fi
+  holder_pid=$(cat "$lockdir/pid" 2>/dev/null) || holder_pid=""
+  if [ -z "$holder_pid" ]; then
+    sleep 1
+    holder_pid=$(cat "$lockdir/pid" 2>/dev/null) || holder_pid=""
+  fi
+  holder_owner=$(cat "$lockdir/owner" 2>/dev/null) || holder_owner=""
+  case $holder_pid in
+    ''|*[!0-9]*)
+      rm -rf "$lockdir" 2>/dev/null || true
+      ;;
+    *)
+      if kill -0 "$holder_pid" 2>/dev/null; then
+        DEN_LOCK_HOLDER="${holder_owner:-den} (pid $holder_pid)"
+        return 1
+      fi
+      rm -rf "$lockdir" 2>/dev/null || true
+      ;;
+  esac
+  if mkdir "$lockdir" 2>/dev/null; then
+    printf '%s\n' "$$" >"$lockdir/pid"
+    printf '%s\n' "$owner" >"$lockdir/owner"
+    DEN_LOCK_DIR=$lockdir
+    DEN_LOCK_HELD=$$
+    export DEN_LOCK_HELD
+    return 0
+  fi
+  holder_pid=$(cat "$lockdir/pid" 2>/dev/null) || holder_pid="?"
+  holder_owner=$(cat "$lockdir/owner" 2>/dev/null) || holder_owner="den"
+  DEN_LOCK_HOLDER="$holder_owner (pid $holder_pid)"
+  return 1
+}
+
+den_lock_release() {
+  if [ -n "${DEN_LOCK_DIR:-}" ] && [ -d "$DEN_LOCK_DIR" ]; then
+    if [ "$(cat "$DEN_LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+      rm -rf "$DEN_LOCK_DIR"
+    fi
+    DEN_LOCK_DIR=""
+  fi
+}
+
 den_runtime_cleanup() {
   den_lane_stop
   den_sudo_keepalive_stop
+  den_lock_release
   if [ -n "${DEN_RUNTIME:-}" ] && [ -d "$DEN_RUNTIME" ]; then
     rm -rf "$DEN_RUNTIME"
   fi

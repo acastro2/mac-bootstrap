@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # vm/rex-idle-restart.sh — check whether every Rex terminal pane is idle, and
 # restart rex.service (or report a pending VM reboot) only when pending AND idle.
-# Exits 0 and prints one summary line. Runs inside the Linux guest (bash 5).
+# Prints two lines and exits 0:
+#   line 1: DEN_IDLE=idle|busy DEN_REX_PENDING=0|1 DEN_VM_REBOOT=0|1
+#   line 2: human summary
+# Runs inside the Linux guest (bash 5).
 set -euo pipefail
 
 mode="restart"
@@ -21,6 +24,9 @@ while [ $# -gt 0 ]; do
 done
 
 log_file="${DEN_NIGHTLY_LOG:-$HOME/.local/state/den/nightly.log}"
+rex_pending=0
+vm_reboot_pending=0
+
 log_line() {
   local dir
   dir=$(dirname "$log_file")
@@ -28,13 +34,20 @@ log_line() {
   printf '[%s] rex-idle-restart: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$log_file" 2>/dev/null || true
 }
 
-emit() {
-  log_line "$*"
-  printf '%s\n' "$*"
+emit_result() {
+  local idle_tok=$1 summary=$2 verdict
+  verdict="DEN_IDLE=${idle_tok} DEN_REX_PENDING=${rex_pending} DEN_VM_REBOOT=${vm_reboot_pending}"
+  log_line "$verdict | $summary"
+  printf '%s\n%s\n' "$verdict" "$summary"
 }
 
+reboot_file="${REBOOT_REQUIRED_FILE:-/var/run/reboot-required}"
+if [ -f "$reboot_file" ]; then
+  vm_reboot_pending=1
+fi
+
 if ! command -v jq >/dev/null 2>&1; then
-  emit "busy: jq is not installed"
+  emit_result busy "busy: jq is not installed"
   exit 0
 fi
 
@@ -43,21 +56,15 @@ if [ -z "$rex_bin" ]; then
   rex_bin=$(command -v rex 2>/dev/null) || rex_bin="$HOME/.local/bin/rex"
 fi
 
-reboot_file="${REBOOT_REQUIRED_FILE:-/var/run/reboot-required}"
-vm_reboot_pending=0
-if [ -f "$reboot_file" ]; then
-  vm_reboot_pending=1
-fi
-
 if [ ! -x "$rex_bin" ]; then
   if [ "$vm_reboot_pending" = 1 ]; then
     if [ "$mode" = check ]; then
-      emit "idle (pending: vm-reboot-required)"
+      emit_result idle "idle (pending: vm-reboot-required)"
     else
-      emit "idle: vm-reboot-required"
+      emit_result idle "idle: vm-reboot-required"
     fi
   else
-    emit "none pending"
+    emit_result busy "none pending"
   fi
   exit 0
 fi
@@ -76,24 +83,23 @@ if [ -n "$server_ver_json" ]; then
   running_ver=$(printf '%s' "$server_ver_json" | jq -r '.rex_version // empty' 2>/dev/null) || running_ver=""
 fi
 
-rex_pending=0
 if [ -n "$installed_ver" ] && [ -n "$running_ver" ] && [ "$installed_ver" != "$running_ver" ]; then
   rex_pending=1
 fi
 
 if [ "$mode" = restart ] && [ "$rex_pending" = 0 ] && [ "$vm_reboot_pending" = 0 ]; then
-  emit "none pending"
+  emit_result busy "none pending"
   exit 0
 fi
 
 if [ -z "$running_ver" ]; then
-  emit "busy: rex server unreachable"
+  emit_result busy "busy: rex server unreachable"
   exit 0
 fi
 
 sessions_json=$("${rex_cmd[@]}" ls --json 2>/dev/null) || sessions_json=""
 if [ -z "$sessions_json" ] || ! printf '%s' "$sessions_json" | jq -e '.sessions' >/dev/null 2>&1; then
-  emit "busy: rex ls failed"
+  emit_result busy "busy: rex ls failed"
   exit 0
 fi
 
@@ -140,8 +146,9 @@ for sid in "${sids[@]}"; do
       continue
     fi
 
-    has_idle=$(printf '%s' "$ps_json" | jq -r '[.records[]? | select(.state == "idle")] | length')
     fg_name=$(printf '%s' "$pr_json" | jq -r '.foreground.name // empty')
+    fg_pid=$(printf '%s' "$pr_json" | jq -r '.foreground.pid // empty')
+    child_pid=$(printf '%s' "$pr_json" | jq -r '.child.pid // empty')
     last_exit=$(printf '%s' "$pr_json" | jq -r 'if .last_exit == null then "" else (.last_exit | tostring) end')
 
     if [ -z "$fg_name" ]; then
@@ -159,15 +166,42 @@ for sid in "${sids[@]}"; do
     fg_base=${fg_base##*/}
     case $fg_base in
       zsh|bash|sh)
-        log_line "pane $bid: idle (shell:$fg_base)"
+        if ! [[ "$child_pid" =~ ^[0-9]+$ ]] || ! [[ "$fg_pid" =~ ^[0-9]+$ ]] || [ "$fg_pid" != "$child_pid" ]; then
+          busy_count=$((busy_count + 1))
+          busy_reasons+=("shell:subshell")
+          log_line "pane $bid: busy (shell subshell fg_pid=${fg_pid:-none} child_pid=${child_pid:-none})"
+          continue
+        fi
+        bg_child=$(ps -eo ppid=,comm= 2>/dev/null | awk -v p="$child_pid" '$1 == p { print $2; exit }') || bg_child=""
+        if [ -n "$bg_child" ]; then
+          busy_count=$((busy_count + 1))
+          busy_reasons+=("bg=$bg_child")
+          log_line "pane $bid: busy (background job $bg_child under $fg_base pid $child_pid)"
+        else
+          log_line "pane $bid: idle (shell:$fg_base pid=$child_pid)"
+        fi
         ;;
       claude|opencode)
-        if [ "${has_idle:-0}" -gt 0 ]; then
-          log_line "pane $bid: idle ($fg_base:idle)"
+        if ! [[ "$fg_pid" =~ ^[0-9]+$ ]]; then
+          busy_count=$((busy_count + 1))
+          busy_reasons+=("${fg_base}:no-pid")
+          log_line "pane $bid: busy ($fg_base has no foreground pid)"
+          continue
+        fi
+        matched_idle=$(printf '%s' "$ps_json" | jq -r --argjson pid "$fg_pid" \
+          '[.records[]? | select(.state == "idle" and (.owner.pid // -1) == $pid)] | length')
+        any_idle=$(printf '%s' "$ps_json" | jq -r \
+          '[.records[]? | select(.state == "idle")] | length')
+        if [ "${matched_idle:-0}" -gt 0 ]; then
+          log_line "pane $bid: idle ($fg_base:ready pid=$fg_pid)"
+        elif [ "${any_idle:-0}" -gt 0 ]; then
+          busy_count=$((busy_count + 1))
+          busy_reasons+=("${fg_base}:stale-status")
+          log_line "pane $bid: busy ($fg_base status owner.pid mismatch for fg pid $fg_pid)"
         else
           busy_count=$((busy_count + 1))
-          busy_reasons+=("${fg_base}:no-idle-status")
-          log_line "pane $bid: busy ($fg_base has no idle program_status)"
+          busy_reasons+=("${fg_base}:no-status")
+          log_line "pane $bid: busy ($fg_base has no status record)"
         fi
         ;;
       *)
@@ -198,7 +232,7 @@ if [ "$busy_count" -gt 0 ]; then
   if [ "$vm_reboot_pending" = 1 ]; then
     suffix=" (vm-reboot-required)"
   fi
-  emit "busy: $busy_count pane(s): $summary$suffix"
+  emit_result busy "busy: $busy_count pane(s): $summary$suffix"
   exit 0
 fi
 
@@ -211,23 +245,23 @@ if [ "$mode" = check ]; then
     pending_note="${pending_note:+$pending_note, }rex ${running_ver}->${installed_ver}"
   fi
   if [ -n "$pending_note" ]; then
-    emit "idle (pending: $pending_note)"
+    emit_result idle "idle (pending: $pending_note)"
   else
-    emit "idle"
+    emit_result idle "idle"
   fi
   exit 0
 fi
 
 # Default mode: pending AND idle.
 if [ "$vm_reboot_pending" = 1 ]; then
-  emit "idle: vm-reboot-required"
+  emit_result idle "idle: vm-reboot-required"
   exit 0
 fi
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if systemctl --user restart rex.service >>"$log_file" 2>&1; then
-  emit "restarted rex.service ($running_ver -> $installed_ver)"
+  emit_result idle "restarted rex.service ($running_ver -> $installed_ver)"
 else
-  emit "failed: systemctl --user restart rex.service ($running_ver -> $installed_ver)"
+  emit_result busy "failed: systemctl --user restart rex.service ($running_ver -> $installed_ver)"
 fi
 exit 0

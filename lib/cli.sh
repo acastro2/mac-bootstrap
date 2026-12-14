@@ -931,10 +931,21 @@ den_cmd_nightly() {
   den_state_dir_init
 
   local log="$DEN_STATE_DIR/nightly.log"
+  if ! den_lock_acquire nightly; then
+    printf '[%s] skipped: lock held by %s\n' "$(den_now)" "$DEN_LOCK_HOLDER" >>"$log"
+    exit 0
+  fi
+  trap den_lock_release EXIT
+  trap 'den_lock_release; trap - EXIT; exit 130' INT
+  trap 'den_lock_release; trap - EXIT; exit 143' TERM
+  trap 'den_lock_release; trap - EXIT; exit 129' HUP
+
   local started t0 t1 seconds pulled="" rex_status="skipped" vm_status="ok"
   local failed_list="" step_fail="" rc=0
   local branch="" base="" default_branch="" dirty=""
   local vm=${AGENT_VM:-} rex_out="" rex_rc=0 vm_rc=0
+  local verdict_line="" summary_line="" v_idle="" v_rex_pending="" v_vm_reboot="" v_valid=0
+  local tok1="" tok2="" tok3="" extra=""
   local notify_parts="" p="" msg="" esc_msg=""
 
   started=$(den_now)
@@ -993,33 +1004,68 @@ den_cmd_nightly() {
     rex_rc=0
     rex_out=$(den_vm_to 60 limactl shell "$vm" -- bash -c "${DEN_GUEST_ENV}bash -s" \
       <"$DEN_ROOT/vm/rex-idle-restart.sh" 2>>"$log") || rex_rc=$?
-    rex_out=$(printf '%s\n' "$rex_out" | awk 'NF { line = $0 } END { print line }')
+    verdict_line=$(printf '%s\n' "$rex_out" | sed -n '1p')
+    summary_line=$(printf '%s\n' "$rex_out" | sed -n '2p')
+    v_idle="busy"
+    v_rex_pending="0"
+    v_vm_reboot="0"
+    v_valid=0
+    if [ "$rex_rc" -eq 0 ] && [ -n "$verdict_line" ]; then
+      tok1=""
+      tok2=""
+      tok3=""
+      extra=""
+      IFS=' ' read -r tok1 tok2 tok3 extra <<EOF
+$verdict_line
+EOF
+      if [ -z "$extra" ]; then
+        case $tok1 in
+          DEN_IDLE=idle) v_idle=idle ;;
+          DEN_IDLE=busy) v_idle=busy ;;
+          *) v_idle="" ;;
+        esac
+        case $tok2 in
+          DEN_REX_PENDING=0) v_rex_pending=0 ;;
+          DEN_REX_PENDING=1) v_rex_pending=1 ;;
+          *) v_rex_pending="" ;;
+        esac
+        case $tok3 in
+          DEN_VM_REBOOT=0) v_vm_reboot=0 ;;
+          DEN_VM_REBOOT=1) v_vm_reboot=1 ;;
+          *) v_vm_reboot="" ;;
+        esac
+        if [ -n "$v_idle" ] && [ -n "$v_rex_pending" ] && [ -n "$v_vm_reboot" ]; then
+          v_valid=1
+        fi
+      fi
+    fi
     if [ "$rex_rc" -ne 0 ]; then
       rex_status="failed (exit $rex_rc)"
       step_fail="${step_fail:+$step_fail, }rex-idle-restart"
-    elif [ -z "$rex_out" ]; then
-      rex_status="unknown"
+    elif [ "$v_valid" != 1 ]; then
+      rex_status="unparsable verdict (treated as busy)"
+      v_idle="busy"
+      v_vm_reboot="0"
+    elif [ -n "$summary_line" ]; then
+      rex_status=$summary_line
     else
-      rex_status=$rex_out
+      rex_status=$verdict_line
     fi
-    printf '[%s] guest rex-idle-restart: %s\n' "$(den_now)" "$rex_status" >>"$log"
-    case $rex_status in
-      *idle*vm-reboot-required*|*vm-reboot-required*idle*)
-        printf '[%s] VM reboot required and all panes idle; running den vm restart\n' "$(den_now)" >>"$log"
-        vm_rc=0
-        DEN_UI=plain DEN_STATE_DIR="$DEN_STATE_DIR" DEN_CONFIG="$DEN_CONFIG" \
-          "$DEN_ROOT/bin/den" vm restart </dev/null >>"$log" 2>&1 || vm_rc=$?
-        if [ "$vm_rc" -eq 0 ]; then
-          vm_status="restarted"
-        else
-          vm_status="restart-failed"
-          step_fail="${step_fail:+$step_fail, }vm restart"
-        fi
-        ;;
-      *vm-reboot-required*)
-        vm_status="reboot-pending"
-        ;;
-    esac
+    printf '[%s] guest rex-idle-restart: verdict=%s summary=%s\n' "$(den_now)" "${verdict_line:-empty}" "$rex_status" >>"$log"
+    if [ "$rex_rc" -eq 0 ] && [ "$v_valid" = 1 ] && [ "$v_idle" = idle ] && [ "$v_vm_reboot" = 1 ]; then
+      printf '[%s] VM reboot required and all panes idle; running den vm restart\n' "$(den_now)" >>"$log"
+      vm_rc=0
+      DEN_UI=plain DEN_STATE_DIR="$DEN_STATE_DIR" DEN_CONFIG="$DEN_CONFIG" \
+        "$DEN_ROOT/bin/den" vm restart </dev/null >>"$log" 2>&1 || vm_rc=$?
+      if [ "$vm_rc" -eq 0 ]; then
+        vm_status="restarted"
+      else
+        vm_status="restart-failed"
+        step_fail="${step_fail:+$step_fail, }vm restart"
+      fi
+    elif [ "$v_valid" = 1 ] && [ "$v_vm_reboot" = 1 ]; then
+      vm_status="reboot-pending"
+    fi
   fi
 
   # (d) Write last-nightly.json.

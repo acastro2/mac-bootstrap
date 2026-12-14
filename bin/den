@@ -338,6 +338,11 @@ den_link_self() {
 den_cmd_up() {
   den_parse_run_flags "$@"
   den_config_load
+  if ! den_lock_acquire up; then
+    ui_err "another den run is active: $DEN_LOCK_HOLDER (wait for it to finish, or see ~/.local/state/den/nightly.log)"
+    exit 1
+  fi
+  trap den_lock_release EXIT
   den_phases_load
   den_validate_selection
   den_run_args_from_flags
