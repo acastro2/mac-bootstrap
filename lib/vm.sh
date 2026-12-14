@@ -918,6 +918,8 @@ echo "disk=${u:-?}"
 if [ -z "$1" ]; then echo hostloop=unknown
 elif timeout 3 bash -c 'exec 3<>/dev/tcp/host.lima.internal/$1' _ "$1" >/dev/null 2>&1; then echo hostloop=open
 else echo hostloop=closed; fi
+if command -v ss >/dev/null 2>&1 && ss -lH --vsock 2>/dev/null | grep -Eq '(^|[[:space:]])(\*|[0-9]+):22([[:space:]]|$)'; then echo sshvsock=ok
+else echo sshvsock=no; fi
 PROBE
   ) || out=""
   if [ -z "$out" ]; then
@@ -986,6 +988,8 @@ PROBE
         printf 'vm: host loopback reachable from the guest (escape U1; fix: den vm down && den up --only=vm)\n'
         leak=1
         ;;
+      sshvsock=ok) printf 'vm: ssh over vsock: listening\n' ;;
+      sshvsock=*) printf 'vm: ssh over vsock: not listening (takes effect after: den vm restart)\n' ;;
       disk=*)
         disk=${line#disk=}
         disk=${disk%\%}

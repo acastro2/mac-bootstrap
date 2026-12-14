@@ -20,6 +20,7 @@ throws the whole box away and builds a new one.
 | --- | --- | --- |
 | Code | VM-owned clones in `~/code`, pushed and pulled through GitHub | The Mac never runs a file the VM wrote |
 | SSH keys | **Not forwarded** (`ssh.forwardAgent: false`) | The guest has its own `gh` login, so it never borrows the Mac's 1Password agent |
+| SSH transport | Lima host agent proxies local SSH to guest `vsock::22` (`/etc/systemd/system/ssh.socket.d/vsock.conf`, TCP 22 kept) | Transport only: same `sshd`, same auth, host→guest direction unchanged. Faster than gvisor/GRPC (Lima benchmark: 6.32 Gbits/sec SSH w/ vsock vs 5.37 GRPC vs 4.06 SSH w/o vsock). Opt out: `LIMA_SSH_OVER_VSOCK=false` on the Mac, or delete `/etc/systemd/system/ssh.socket.d/vsock.conf` in the guest and run `den vm restart` |
 | API keys | `limactl copy` of `~/.config/zsh/.api-keys.zsh`, mode 600 | `op` stays on the Mac; every key still reaches the dev box, on purpose |
 | Browse relay | `rex forward -R 127.0.0.1:19988` plus the relay token, mode 600 | VM agents drive the Mac browser; the relay port is not mirrored back (Lima `portForwards` ignores it) |
 | Superlogical MCP | The URL from the den bundle, piped on stdin by the `vm-mcp` phase into `claude mcp add` in the guest | The VM's Claude Code gets the same MCP. The URL rides argv in the guest for about a second ([contract rule 5](../docs/den/CONTRACT.md)) |
@@ -212,7 +213,7 @@ On a new Mac:
 | Mac browse relay | 60 s | `browse serve` when 127.0.0.1:19988 does not answer; PID tracked, one try a minute |
 | Tunnel VM → relay | 60 s | Probes the relay **inside** the guest; if the Mac answers and the guest does not, exits so launchd rebuilds the tunnel |
 | API keys, relay token | 5 min (and on reconnect) | Copied in (mode 600) when the sha256 changed |
-| browse link, docker, rex, obsidian-sync, claude-rc | 5 min (and on reconnect) | `vm/guest-heal.sh`, piped into the guest |
+| browse link, docker, rex, obsidian-sync, claude-rc, ssh vsock drop-in | 5 min (and on reconnect) | `vm/guest-heal.sh`, piped into the guest |
 | `code` in the VM | instant | Opens VS Code on the Mac over Remote-SSH |
 
 Every `limactl shell` and `copy` is bounded with a timeout. State (backoff

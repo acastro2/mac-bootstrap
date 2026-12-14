@@ -117,4 +117,23 @@ fi
 # 4. The `code` bridge inbox (read by vm-up.sh on the Mac).
 mkdir -p "$HOME/.local/state/vm-open" 2>/dev/null || say "could not create the code inbox dir"
 : >>"$HOME/.local/state/vm-open/requests" 2>/dev/null || say "could not create the code inbox file"
+
+# 5. sshd over AF_VSOCK: add vsock::22 alongside TCP 22 so Lima (>= 2.0, vz)
+#    proxies SSH over vsock instead of gvisor's port forwarder (Lima PR #3979).
+#    Matches the INI output of Lima's `mode: yq` provision. Never restarts
+#    ssh.socket here (that could drop live sessions); takes effect on next boot.
+if command -v systemctl >/dev/null 2>&1; then
+  vsock_dropin=/etc/systemd/system/ssh.socket.d/vsock.conf
+  vsock_want=$'[Socket]\nListenStream = vsock::22\n'
+  if ! [ -f "$vsock_dropin" ] || ! printf '%s' "$vsock_want" | cmp -s - "$vsock_dropin" 2>/dev/null; then
+    if sudo -n mkdir -p /etc/systemd/system/ssh.socket.d 2>/dev/null &&
+      printf '%s' "$vsock_want" | sudo -n tee "$vsock_dropin" >/dev/null 2>&1 &&
+      sudo -n chmod 644 "$vsock_dropin" 2>/dev/null &&
+      sudo -n systemctl daemon-reload >/dev/null 2>&1; then
+      say "wrote $vsock_dropin (takes effect after: den vm restart)"
+    else
+      say "could not write $vsock_dropin"
+    fi
+  fi
+fi
 exit 0
