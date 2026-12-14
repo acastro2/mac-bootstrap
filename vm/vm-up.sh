@@ -45,6 +45,8 @@ BOOTSTRAP="${VM_UP_BOOTSTRAP:-$DEN_ROOT/bin/den up}"
 BROWSE="$HOME/.local/bin/browse"
 REX_CLI="${REX_CLI:-$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex}"
 SSH_CFG="$HOME/.lima/$VM/ssh.config"
+EC2_SSH="${DEN_EC2_SSH_HOST:-den-ec2}"
+EC2_MARKER="$STATE/ec2-bridge.enabled"
 # launchd gives a bare PATH; Homebrew goes AFTER the caller's PATH so a
 # caller's (or a test's) commands win.
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
@@ -332,7 +334,7 @@ recent_opens() {
 
 # open_line PATH: the one thing the guest may ask the Mac to do.
 open_line() {
-  local p=${1:-} enc="" now last last_t last_p
+  local p=${1:-} alias=${2:-lima-$VM} enc="" now last last_t last_p
   if [ -z "$p" ]; then
     log "refused code request: empty path"
     return 1
@@ -373,8 +375,8 @@ open_line() {
   # </dev/null: code would otherwise inherit the request stream as stdin and
   # eat the requests behind this one. Backgrounded so a slow launch never
   # stalls the bridge; the caller waits for it.
-  code --folder-uri "vscode-remote://ssh-remote+lima-$VM$enc" </dev/null >/dev/null 2>&1 &
-  log "opened VS Code on $p"
+  code --folder-uri "vscode-remote://ssh-remote+$alias$enc" </dev/null >/dev/null 2>&1 &
+  log "opened VS Code on $p ($alias)"
 }
 
 open_bridge() {
@@ -400,6 +402,108 @@ open_bridge() {
         state_set bridge.offset "$off"
       done < <(ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
         -F "$SSH_CFG" "lima-$VM" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" 2>/dev/null)
+    fi
+    sleep 10 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+}
+
+# ── EC2 bridge (opt-in marker: ~/.local/state/rex-vm/ec2-bridge.enabled) ──
+# The EC2 workstation is never started or managed here. When the marker
+# exists (den vm up ec2 --bridge), the Mac opens connections to EC2 over
+# `ssh den-ec2` (SSM tunnel in Lima): a reverse loopback for the paired
+# browse relay and a code . request stream that opens VS Code. No agent
+# forwarding, no public ports, no credential files copied. With no marker
+# this loop only tests for the file every 10 s and writes nothing.
+ec2_watch_loop() {
+  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" sleep_pid="" off size line rc
+  trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
+  rm -f "$fifo"
+  mkfifo "$fifo" 2>/dev/null || { log "ec2: mkfifo failed"; return 1; }
+  while [ -f "$EC2_MARKER" ]; do
+    if [ ! -f "$STATE/ec2-bridge.offset" ]; then
+      # shellcheck disable=SC2016  # expanded in the EC2 guest.
+      size=$(to_run 15 ssh -o BatchMode=yes -o ConnectTimeout=8 -o ForwardAgent=no "$EC2_SSH" \
+        'stat -c %s "$HOME/.local/state/vm-open/requests" 2>/dev/null || echo 0' 2>/dev/null |
+        tr -d '\r' | head -n 1) || size=0
+      case ${size:-} in ''|*[!0-9]*) size=0 ;; esac
+      state_set ec2-bridge.offset "$size"
+    fi
+    off=$(state_get ec2-bridge.offset)
+    case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    # shellcheck disable=SC2016  # expanded in the EC2 guest.
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+      -o ForwardAgent=no "$EC2_SSH" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" \
+      >"$fifo" 2>/dev/null &
+    ssh_pid=$!
+    exec 3<"$fifo"
+    while :; do
+      line=""
+      if IFS= read -r -t 2 line <&3; then
+        [ -f "$EC2_MARKER" ] || break
+        [ -n "$line" ] || continue
+        open_line "$line" "$EC2_SSH" || true
+        off=$((off + $(printf '%s' "$line" | wc -c | tr -d ' ') + 1))
+        state_set ec2-bridge.offset "$off"
+      else
+        rc=$?
+        [ "$rc" -gt 128 ] || break
+        [ -f "$EC2_MARKER" ] || break
+        kill -0 "$ssh_pid" 2>/dev/null || break
+      fi
+    done
+    exec 3<&-
+    kill "$ssh_pid" 2>/dev/null || true
+    wait "$ssh_pid" 2>/dev/null || true
+    ssh_pid=""
+    [ -f "$EC2_MARKER" ] || break
+    sleep 5 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+  rm -f "$fifo"
+}
+
+ec2_bridge_loop() {
+  local tunnel_pid="" watch_pid="" sleep_pid="" tunnel_next=0 now was_enabled=0
+  trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
+  while :; do
+    if [ -f "$EC2_MARKER" ]; then
+      was_enabled=1
+      now=$(date +%s)
+      if [ -z "$tunnel_pid" ] || ! kill -0 "$tunnel_pid" 2>/dev/null; then
+        tunnel_pid=""
+        if [ "$now" -ge "$tunnel_next" ]; then
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o ForwardAgent=no -o ExitOnForwardFailure=yes -N \
+            -R 127.0.0.1:19988:127.0.0.1:19988 "$EC2_SSH" \
+            >>"$STATE/ec2-bridge.log" 2>&1 &
+          tunnel_pid=$!
+          log "ec2: browse reverse loopback requested (127.0.0.1:19988 via $EC2_SSH)"
+          tunnel_next=$((now + 60))
+        fi
+      fi
+      if [ -z "$watch_pid" ] || ! kill -0 "$watch_pid" 2>/dev/null; then
+        ec2_watch_loop &
+        watch_pid=$!
+      fi
+    elif [ "$was_enabled" = 1 ]; then
+      was_enabled=0
+      if [ -n "$watch_pid" ]; then
+        kill "$watch_pid" 2>/dev/null || true
+        wait "$watch_pid" 2>/dev/null || true
+        watch_pid=""
+      fi
+      if [ -n "$tunnel_pid" ]; then
+        kill "$tunnel_pid" 2>/dev/null || true
+        wait "$tunnel_pid" 2>/dev/null || true
+        tunnel_pid=""
+        log "ec2: bridge stopped"
+      fi
+      tunnel_next=0
     fi
     sleep 10 &
     sleep_pid=$!
@@ -647,6 +751,7 @@ watch_loop &
 WATCH_PID=$!
 state_set watch.pid "$WATCH_PID"
 open_bridge &
+ec2_bridge_loop &
 if [ "$EVENTS" = 1 ] && [ -x "$REX_CLI" ]; then
   watch_events "$WATCH_PID" &
 fi

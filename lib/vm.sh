@@ -289,6 +289,17 @@ den_cmd_vm() {
     shift
   fi
   den_config_load
+  # Opt-in EC2 provider: `den vm up|down|restart|shell|status ec2 ...`.
+  # Lima stays the default; every path without `ec2` is unchanged.
+  case $sub in
+    up|down|restart|shell|status)
+      if [ "${1:-}" = ec2 ]; then
+        shift
+        den_ec2_cmd "$sub" "$@"
+        return
+      fi
+      ;;
+  esac
   case $sub in
     resources) den_vm_resources && den_vm_resources_line ;;
     up) den_vm_up "$@" ;;
@@ -302,7 +313,7 @@ den_cmd_vm() {
     backup) den_vm_backup "$@" ;;
     restore) den_vm_restore "$@" ;;
     pair) den_vm_pair "$@" ;;
-    *) den_die "usage: den vm resources|up|down|restart|shell|status|logs|rebuild|obsidian-sync|backup|restore|pair" ;;
+    *) den_die "usage: den vm resources|up|down|restart|shell|status|logs|rebuild|obsidian-sync|backup|restore|pair (or up|down|restart|shell|status ec2)" ;;
   esac
 }
 
