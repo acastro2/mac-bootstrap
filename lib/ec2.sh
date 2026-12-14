@@ -431,16 +431,53 @@ den_ec2_wait_ssh() { # den_ec2_wait_ssh [SECS]
 
 # ── Guest setup (opt-in) ─────────────────────────────────────────────
 den_ec2_provision_guest() {
-  local gdir='.local/share/den' cmd rex="" host
+  local gdir='.local/share/den' cmd rex="" host remote
   if ! den_ec2_alias_check; then
     DEN_EC2_ERR=$DEN_EC2_ALIAS_ERR
     return 1
   fi
+  if ! git -C "$DEN_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    DEN_EC2_ERR="$DEN_ROOT is not a git checkout; refusing to copy untracked files"
+    return 1
+  fi
   host=$DEN_EC2_SSH_HOST
+  remote=$(cat <<'REMOTE'
+set -eu
+target="$HOME/$DEN_EC2_GDIR"
+stage=$(mktemp -d "$HOME/.den-copy.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+tar -xzf - -C "$stage"
+if [ ! -x "$stage/bin/den" ] || [ ! -f "$stage/vm/ec2-provision.sh" ]; then
+  echo "den archive is incomplete" >&2
+  exit 1
+fi
+if [ -e "$target" ] || [ -L "$target" ]; then
+  if [ ! -d "$target" ] || [ -L "$target" ]; then
+    echo "refusing to replace $target: not a directory" >&2
+    exit 1
+  fi
+  if [ -n "$(ls -A "$target" 2>/dev/null)" ] && [ ! -e "$target/bin/den" ]; then
+    echo "refusing to replace $target: not a den checkout" >&2
+    exit 1
+  fi
+  mkdir -p "$target"
+  cp -a "$stage/." "$target/"
+  rm -rf "$stage"
+  trap - EXIT
+else
+  mkdir -p "$(dirname "$target")"
+  mv "$stage" "$target"
+  trap - EXIT
+fi
+REMOTE
+)
   ui_step "copying the den checkout into $host:~/$gdir"
-  if ! tar -C "$DEN_ROOT" --exclude .git -czf - . 2>/dev/null |
+  # Stream only tracked files (never untracked files from the Mac), and never
+  # delete an existing directory that is not a den checkout.
+  if ! git -C "$DEN_ROOT" ls-files -z |
+    tar -C "$DEN_ROOT" --null -T - -czf - 2>/dev/null |
     den_vm_to 300 ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no "$host" \
-      "rm -rf \"\$HOME/$gdir.new\" && mkdir -p \"\$HOME/$gdir.new\" && tar -xzf - -C \"\$HOME/$gdir.new\" && rm -rf \"\$HOME/$gdir\" && mv \"\$HOME/$gdir.new\" \"\$HOME/$gdir\""; then
+      "DEN_EC2_GDIR=$(den_ec2_shq "$gdir") bash -c $(den_ec2_shq "$remote")"; then
     DEN_EC2_ERR="could not copy the den checkout into $host"
     return 1
   fi
@@ -468,6 +505,24 @@ den_ec2_provision_guest() {
 
 den_ec2_bridge_ctl() { # den_ec2_bridge_ctl enable|disable|status
   bash "${DEN_ROOT}/vm/ec2-bridge.sh" "$1"
+}
+
+# Run the sibling `den link` command as a subprocess. On the Mac it delegates
+# to Lima via limactl shell, so the Lima VM must already be Running.
+den_ec2_link_cmd() { # den_ec2_link_cmd up|down
+  local den_cli=""
+  if [ -n "${DEN_EC2_DEN_CLI:-}" ]; then
+    den_cli=$DEN_EC2_DEN_CLI
+  elif command -v den >/dev/null 2>&1; then
+    den_cli=$(command -v den)
+  elif [ -n "${DEN_ROOT:-}" ] && [ -x "$DEN_ROOT/bin/den" ]; then
+    den_cli="$DEN_ROOT/bin/den"
+  fi
+  if [ -z "$den_cli" ]; then
+    ui_warn "den CLI not found; cannot run: den link $1"
+    return 1
+  fi
+  "$den_cli" link "$1" </dev/null
 }
 
 # ── den vm ... ec2 commands ──────────────────────────────────────────
@@ -547,6 +602,12 @@ den_ec2_up() {
       den_die "unexpected instance state: $KV_STATE"
       ;;
   esac
+  ui_step "starting the private link (den link up)"
+  if den_ec2_link_cmd up; then
+    ui_ok "private link transport started (den link up)"
+  else
+    ui_warn "den link up failed; ssh $DEN_EC2_SSH_HOST may not be ready"
+  fi
   if den_ec2_alias_check; then
     ui_step "waiting for the SSM link (ssh $DEN_EC2_SSH_HOST)"
     if den_ec2_wait_ssh "${DEN_EC2_SSH_WAIT:-120}"; then
@@ -586,6 +647,12 @@ den_ec2_down() {
   fi
   den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
   den_ec2_bridge_ctl disable >/dev/null 2>&1 || true
+  ui_step "stopping the private link (den link down)"
+  if den_ec2_link_cmd down; then
+    ui_ok "private link transport stopped (den link down)"
+  else
+    ui_warn "den link down failed; stop the link by hand: den link down"
+  fi
   den_ec2_verify || den_die "$DEN_EC2_ERR"
   case $KV_STATE in
     terminated) den_die "instance $DEN_EC2_INSTANCE_ID is terminated; den never creates or terminates instances" ;;

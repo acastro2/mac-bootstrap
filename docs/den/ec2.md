@@ -55,6 +55,11 @@ It also manages the SSM port-forward listener on Lima's `127.0.0.1:43222`.
 Den reads this file as data, never sources it. An optional `DEN_EC2_NAME`
 field overrides the expected `Name` tag (default `den-ec2`).
 
+`den vm up ec2` runs `den link up` as a subprocess automatically after the
+instance is running and before waiting for SSH. `den vm down ec2` runs
+`den link down` to tear the transport down on an explicit stop (and
+`den vm restart ec2` does both through down then up).
+
 The Mac has no AWS CLI. The Mac runs AWS CLI commands inside the Lima guest
 over `ssh lima-agent`. Configure the AWS profile in Lima, not on the Mac, and
 never copy AWS credentials onto EC2.
@@ -83,13 +88,13 @@ its ProxyCommand uses `127.0.0.1:43222` through `lima-agent`. It never edits
 is named:
 
 ```sh
-den vm up ec2                    # explicit start only; waits for running and ssh
+den vm up ec2                    # explicit start, den link up, wait for running and ssh
 den vm up ec2 --provision        # start, then opt-in guest setup (safe subset)
 den vm up ec2 --bridge           # start, then enable the Mac bridge in vm-up.sh
 den vm status ec2                # state, checks, tunnel, ssh, bridge, idle dry check
 den vm shell ec2                 # exec ssh -o ForwardAgent=no den-ec2
 den vm restart ec2               # stop, wait stopped, start again
-den vm down ec2                  # disable bridge, then stop-instances (never terminate)
+den vm down ec2                  # disable bridge, den link down, stop-instances (never terminate)
 ```
 
 What the provider checks before every operation:
@@ -109,8 +114,12 @@ when you type `ec2`.
 
 ## Opt-in guest setup
 
-`den vm up ec2 --provision` streams this checkout to `~/.local/share/den` on
-EC2 and runs `vm/ec2-provision.sh` over `ssh den-ec2`. That script:
+`den vm up ec2 --provision` streams this checkout's tracked files (git
+`ls-files`; never untracked files from the Mac) to `~/.local/share/den` on
+EC2. It stages the archive first and refuses to replace an existing directory
+that is not a den checkout; an existing den checkout is updated in place
+without deleting its files. Then it runs `vm/ec2-provision.sh` over
+`ssh den-ec2`. That script:
 
 1. Reads the live instance-id with IMDSv2 and requires it to match
    `DEN_EC2_INSTANCE_ID` from the link config when given.

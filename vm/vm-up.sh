@@ -449,9 +449,14 @@ ec2_watch_loop() {
         state_set ec2-bridge.offset "$off"
       else
         rc=$?
-        [ "$rc" -gt 128 ] || break
+        # Bash 3.2 returns 1 both on a timeout and at EOF; a live ssh child
+        # tells a slow stream apart from a closed one without spinning.
         [ -f "$EC2_MARKER" ] || break
-        kill -0 "$ssh_pid" 2>/dev/null || break
+        if [ "$rc" -eq 1 ] || [ "$rc" -gt 128 ]; then
+          kill -0 "$ssh_pid" 2>/dev/null || break
+          continue
+        fi
+        break
       fi
     done
     exec 3<&-
