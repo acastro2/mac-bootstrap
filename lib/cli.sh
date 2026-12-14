@@ -1101,6 +1101,7 @@ den_cmd_nightly() {
       step_fail="${step_fail:+$step_fail, }rex-idle-restart"
     else
       rex_rc=0
+      # shellcheck disable=SC2094  # the script and its stderr only append to the log.
       rex_out=$(DEN_NIGHTLY_LOG="$log" bash "$rex_script" 2>>"$log") || rex_rc=$?
       den_nightly_parse_verdict "$rex_rc" "$rex_out"
       rex_status=$DEN_VERDICT_REX_STATUS
@@ -1112,6 +1113,7 @@ den_cmd_nightly() {
         if sudo -n true >/dev/null 2>&1; then
           printf '[%s] reboot required and all panes idle; running sudo -n systemctl reboot\n' "$(den_now)" >>"$log"
           vm_rc=0
+          # shellcheck disable=SC2024  # the log is the user's file; only systemctl needs root.
           sudo -n systemctl reboot </dev/null >>"$log" 2>&1 || vm_rc=$?
           if [ "$vm_rc" -eq 0 ]; then
             vm_status="restarted"
