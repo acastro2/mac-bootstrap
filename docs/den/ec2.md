@@ -16,7 +16,7 @@ flowchart LR
   M -->|ssh den-ec2 alias| T[SSM tunnel 127.0.0.1:43222 in Lima]
   T --> E[EC2 workstation]
   L -->|describe/start/stop only| A[AWS API]
-  M -->|code . inbox + browse reverse loopback| E
+  M -->|code . inbox + browse local forward| E
   E -->|den-ec2-idle.timer every 5 min| P[guarded OS poweroff, stop on shutdown]
 ```
 
@@ -146,7 +146,7 @@ file every 10 seconds: no ssh call, no log line and no state file is written.
 | Parity feature | How |
 | --- | --- |
 | `code .` from EC2 | EC2 writes an absolute path to `~/.local/state/vm-open/requests`; the Mac validates it, limits the rate, logs it, and opens VS Code Remote-SSH with `vscode-remote://ssh-remote+den-ec2<path>` |
-| Paired browser | Reverse loopback tunnel: `ssh -N -R 127.0.0.1:19988:127.0.0.1:19988 den-ec2` sends EC2 loopback 19988 to the Mac browse relay. Den does not copy the Mac relay token or any raw credential to EC2; authenticate browse on EC2 separately |
+| Paired browser | Local forward tunnel: `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988 den-ec2` makes the Mac browser reach the EC2 browse relay on loopback 19988. When the marker is enabled, `vm-up.sh` stops a local `browse serve` listener so the forward can bind, and `ensure_relay` does not restart it. Den does not copy the Mac relay token or any raw credential to EC2; authenticate browse on EC2 separately |
 | Rex SSH | Rex connects with `ssh://den-ec2`. `--provision` tries `rex server install ssh://den-ec2 --label ec2 --yes`; if the CLI is absent, add the remote host by hand |
 
 `den vm down ec2` disables the marker first. `vm/vm-up.sh` owns its bridge
@@ -172,10 +172,11 @@ Lima or the link. It powers off the OS only when all conditions hold:
      `tail -c +N -F "$HOME/.local/state/vm-open/requests"` with its shell
      parent;
    - user-owned TCP listeners: only loopback port 4317 with process `bun`
-     running Harness serve, or loopback port 19988 with process `sshd`/`ssh`
-     (the SSH reverse relay). Process, exact port and loopback address must
-     all match. Any other listener, such as bun on another port or sshd on
-     another port, is a dev service and keeps the instance awake;
+     running Harness serve, or loopback port 19988 with process
+     `browse serve` or `sshd`/`ssh` (the browser relay or SSH relay). Process,
+     exact port and loopback address must all match. Any other listener, such
+     as bun on another port or sshd on another port, is a dev service and
+     keeps the instance awake;
    - no login or tty session (`who`, `pts/*`), no other user process, no
      running Docker container.
    Any check error, missing process info or unknown process means
@@ -270,7 +271,7 @@ no active work, and `stop` only after the clock expires. Do not run
 | `lib/vm.sh` | Routes `den vm <sub> ec2` to `lib/ec2.sh`; Lima paths unchanged |
 | `vm/ec2-provision.sh` | Opt-in guest setup on EC2; Docker, code inbox, idle timer; no privilege/kernel/credential copy |
 | `vm/ec2-bridge.sh` | Enables/disables/shows the Mac bridge marker for `vm-up.sh`; no PID-file kills |
-| `vm/vm-up.sh` | Runs opt-in EC2 code inbox and browse reverse loopback loops; idle when opted out |
+| `vm/vm-up.sh` | Runs opt-in EC2 code inbox and browse local forward loops; idle when opted out |
 | `vm/ec2-idle.sh` | Decision rule, precise activity detection, boot reset, identity guard, dry check, guarded poweroff |
 | `vm/den-ec2-idle.service` | systemd oneshot running `/usr/local/lib/den/ec2-idle.sh run` |
 | `vm/den-ec2-idle.timer` | 5-minute timer on EC2 |

@@ -401,8 +401,9 @@ SSH agent and opens no public ports.
   credentials or any raw credential file onto EC2. `--bridge` writes
   `~/.local/state/rex-vm/ec2-bridge.enabled`; `vm/vm-up.sh` then runs opt-in
   loops for the `code .` inbox (VS Code Remote-SSH to `den-ec2`) and the
-  paired browser reverse loopback (`ssh -N -R
-  127.0.0.1:19988:127.0.0.1:19988 den-ec2`). No relay token or other raw
+  paired browser local forward (`ssh -N -L
+  127.0.0.1:19988:127.0.0.1:19988 den-ec2`, with the Mac browse serve yielding
+  port 19988). No relay token or other raw
   credential is copied; browser auth on EC2 is separate. With no marker,
   `vm-up.sh` writes no EC2 state, makes no ssh call and logs nothing. Disable
   removes the marker only; no process is killed from a recorded PID file.
@@ -413,8 +414,9 @@ SSH agent and opens no public ports.
   IMDSv2 instance-id), no session, user job, container or non-exempt user dev
   listener is active, and the current boot has been idle for at least 3600 s
   (`NOW - LAST_BUSY >= 3600`). Only precise known idle infrastructure is
-  exempt: Harness `bun` on loopback port 4317, SSH reverse relay
-  `sshd`/`ssh` on loopback port 19988 (exact process AND port AND loopback),
+  exempt: Harness `bun` on loopback port 4317, browser relay
+  `browse serve` or SSH relay `sshd`/`ssh` on loopback port 19988 (exact
+  process AND port AND loopback),
   the exact code-bridge `tail -c +N -F "$HOME/.local/state/vm-open/requests"`
   and its shell parent, and idle systemd/claude-rc/ob-sync/Rex processes. Any
   other listener or process is busy; any bad input or uncertainty keeps.

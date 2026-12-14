@@ -338,8 +338,9 @@ detect_activity() {
 
   # 4. TCP listeners owned by the workstation user. A listener is exempt only
   #    when process, exact port and loopback address all match known idle
-  #    infrastructure: Harness bun on 127.0.0.1:4317 or the SSH reverse relay
-  #    on 127.0.0.1:19988. Everything else is a dev service.
+  #    infrastructure: Harness bun on 127.0.0.1:4317, the browse relay
+  #    `browse serve`, or the SSH relay on 127.0.0.1:19988. Everything else is
+  #    a dev service.
   if command -v ss >/dev/null 2>&1; then
     if ! out=$(ss -ltnpH 2>/dev/null); then
       ACTIVITY_DETAIL="ss failed"
@@ -383,6 +384,11 @@ detect_activity() {
         if is_loopback_host "$host" && [ "$port" = 19988 ]; then
           case $comm in
             sshd|ssh) continue ;;
+            browse)
+              case $args in
+                *"browse serve"*) continue ;;
+              esac
+              ;;
           esac
         fi
         ACTIVITY=busy

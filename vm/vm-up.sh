@@ -10,10 +10,13 @@
 #                `limactl start` on a missing instance: Lima would create a
 #                default VM with the home folder mounted.
 #   browse relay 127.0.0.1:19988 answers on the Mac, else `browse serve` (PID
-#                tracked, one try a minute).
+#                tracked, one try a minute). When the EC2 bridge marker is
+#                enabled, the Mac relay yields to the EC2 local forward.
 #   tunnel       `rex -S vm forward new -R 19988...` in the foreground; every
 #                minute the relay is probed inside the guest too, and the
-#                script exits so launchd rebuilds a dead tunnel.
+#                script exits so launchd rebuilds a dead tunnel. For EC2 the
+#                opt-in bridge runs `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988
+#                den-ec2`, so the Mac browser reaches the EC2 browse relay.
 #   rex link     `rex -S vm events` watches the VM Rex connection; a drop wakes
 #                the watch loop within seconds, and reconnect runs a heal pass
 #                at once (60 s poll stays as a backstop).
@@ -238,6 +241,12 @@ ensure_vm() {
 # ── Relay ────────────────────────────────────────────────────────────
 ensure_relay() {
   local pid now last
+  # With the EC2 bridge enabled, the EC2 browse relay owns Mac port 19988
+  # through `ssh -N -L`. Starting a local browse serve here would squat the
+  # port and block that tunnel.
+  if [ -f "$EC2_MARKER" ]; then
+    return 1
+  fi
   relay_up && return 0
   pid=$(state_get browse.pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -413,10 +422,11 @@ open_bridge() {
 # ── EC2 bridge (opt-in marker: ~/.local/state/rex-vm/ec2-bridge.enabled) ──
 # The EC2 workstation is never started or managed here. When the marker
 # exists (den vm up ec2 --bridge), the Mac opens connections to EC2 over
-# `ssh den-ec2` (SSM tunnel in Lima): a reverse loopback for the paired
-# browse relay and a code . request stream that opens VS Code. No agent
-# forwarding, no public ports, no credential files copied. With no marker
-# this loop only tests for the file every 10 s and writes nothing.
+# `ssh den-ec2` (SSM tunnel in Lima): a local forward from Mac 19988 to the
+# EC2 browse relay for the paired browser and a code . request stream that
+# opens VS Code. No agent forwarding, no public ports, no credential files
+# copied. With no marker this loop only tests for the file every 10 s and
+# writes nothing.
 ec2_watch_loop() {
   local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line
   trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${marker_pid:-}" ] && kill "$marker_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
@@ -477,6 +487,43 @@ ec2_watch_loop() {
   rm -f "$fifo"
 }
 
+# The local forward needs Mac loopback port 19988 free. A `browse serve`
+# started by browse mcp or an earlier vm-up run may hold it. Kill only a
+# process owned by this user whose command is `browse serve`; an unrelated
+# listener is left alone and the SSH forward fails closed with
+# ExitOnForwardFailure.
+ec2_release_local_relay() {
+  local pids pid cmd killed=0
+  pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)
+  for pid in $pids; do
+    cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || continue
+    case $cmd in
+      *"browse serve"*)
+        kill "$pid" 2>/dev/null || true
+        killed=1
+        ;;
+    esac
+  done
+  pid=$(state_get browse.pid)
+  case ${pid:-} in
+    ''|*[!0-9]*) ;;
+    *)
+      if kill -0 "$pid" 2>/dev/null; then
+        cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || cmd=""
+        case $cmd in
+          *"browse serve"*)
+            kill "$pid" 2>/dev/null || true
+            killed=1
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ "$killed" = 1 ]; then
+    sleep 1
+  fi
+}
+
 ec2_bridge_loop() {
   local tunnel_pid="" watch_pid="" sleep_pid="" tunnel_next=0 now was_enabled=0
   trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
@@ -487,12 +534,13 @@ ec2_bridge_loop() {
       if [ -z "$tunnel_pid" ] || ! kill -0 "$tunnel_pid" 2>/dev/null; then
         tunnel_pid=""
         if [ "$now" -ge "$tunnel_next" ]; then
+          ec2_release_local_relay
           ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-            -o ForwardAgent=no -o ExitOnForwardFailure=yes -N \
-            -R 127.0.0.1:19988:127.0.0.1:19988 "$EC2_SSH" \
+            -o ForwardAgent=no -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none -N \
+            -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$EC2_SSH" \
             >>"$STATE/ec2-bridge.log" 2>&1 &
           tunnel_pid=$!
-          log "ec2: browse reverse loopback requested (127.0.0.1:19988 via $EC2_SSH)"
+          log "ec2: browse local forward requested (Mac 127.0.0.1:$PORT -> EC2 127.0.0.1:$PORT via $EC2_SSH)"
           tunnel_next=$((now + 60))
         fi
       fi

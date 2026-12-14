@@ -2,7 +2,8 @@
 # ec2-bridge.sh — opt-in Mac bridge control for the Den EC2 workstation.
 # vm-up.sh owns the long-running bridge loops when the marker file exists:
 #   - VS Code `code .` inbox requests: the Mac opens VS Code over ssh den-ec2
-#   - browse relay reverse loopback: EC2 127.0.0.1:19988 -> Mac 127.0.0.1:19988
+#   - browse relay local forward: Mac 127.0.0.1:19988 -> EC2 127.0.0.1:19988
+#     (the Mac browse serve yields the port to the SSH forward)
 # The alias `den-ec2` is preconfigured on the Mac with ProxyCommand
 # `ssh -W 127.0.0.1:43222 lima-agent` (SSM tunnel in Lima, managed by den link).
 # No agent forwarding; no public ports on EC2; no credential files copied.

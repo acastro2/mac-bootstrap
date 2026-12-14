@@ -619,7 +619,7 @@ den_ec2_up() {
       fi
       if [ "$do_bridge" = 1 ]; then
         if den_ec2_bridge_ctl enable; then
-          ui_ok "EC2 Mac bridge enabled (code . inbox and browse relay reverse loopback)"
+          ui_ok "EC2 Mac bridge enabled (code . inbox and browse relay local forward)"
         else
           ui_warn "could not enable the EC2 Mac bridge"
         fi
