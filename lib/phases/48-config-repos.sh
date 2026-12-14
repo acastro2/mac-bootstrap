@@ -278,7 +278,24 @@ phase_config_repos() {
   if ! sync_config_repo "Agent skills" "${OPENCODE_SKILLS_REPO:-}" "$HOME/.agents/skills" url; then
     failed="$failed skills"
   fi
+  config_repos_repin_harness
   if [ -n "$failed" ]; then
     den_fail "these config repos failed to sync:$failed" "$fix"
+  fi
+}
+
+# The reset above puts back the harness pins committed in the OpenCode config
+# repo (plugins/harness.ts, the harness MCP command). They belong to the host
+# that committed them: <state>/current or another home, which this host may not
+# have. Then the harness MCP exits with "Module not found". Re-run the installer
+# so this host's pins win even on `den up --only=config-repos`. The harness
+# phase still does the full install (deps, cert, serve).
+config_repos_repin_harness() {
+  local root="$HOME/.agents/skills/harness" bun="$HOME/.local/state/harness/bin/bun" out=""
+  [ -f "$root/src/install.ts" ] && [ -x "$bun" ] || return 0
+  if out=$("$bun" "$root/src/install.ts" --bun "$bun" 2>&1); then
+    ui_ok "harness pins set for this host"
+  else
+    ui_warn "harness pins not set: ${out##*$'\n'} (fix: den up --only=harness)"
   fi
 }
