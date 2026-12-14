@@ -8,6 +8,10 @@
 #                        file the VM wrote.
 #   - no SSH agent:      ssh.forwardAgent: false. The guest holds its own gh
 #                        login instead of borrowing the Mac's 1Password agent.
+#   - SSH over vsock:    the guest's ssh.socket also listens on vsock::22 so
+#                        Lima's host agent dials guest vsock:22 instead of
+#                        gvisor's port forwarder (host->guest only; opens no
+#                        path from the VM to the Mac).
 #   - it does get:       every API key from den.json (mode 600) and the Mac's
 #                        browse relay through the vm-up tunnel, on purpose.
 #
@@ -70,6 +74,16 @@ containerd:
   user: false
 
 provision:
+  # Bind sshd to AF_VSOCK port 22 alongside TCP 22 so Lima (>= 2.0, vz) proxies
+  # SSH over vsock instead of gvisor's port forwarder (Lima PR #3979). Ubuntu
+  # 24.04 ships systemd 255 (auto-bind starts in 256). Needs Lima >= 2.0 for
+  # `mode: yq` (PR #3892). systemd.socket(5): an extra ListenStream= in a
+  # drop-in appends without replacing 0.0.0.0:22 / [::]:22.
+  - mode: yq
+    path: /etc/systemd/system/ssh.socket.d/vsock.conf
+    format: ini
+    expression: |
+      .Socket.ListenStream="vsock::22"
   - mode: system
     script: |
       #!/bin/bash

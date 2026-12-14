@@ -42,6 +42,7 @@ flowchart LR
 | Vault notes (U6) | **OK** | accepted risk D4: a VM note reaches the Mac, by design like git push | none |
 | Rex terminal output (K4) | **OK** | accepted risk D3: confirmed, a VM program wrote the Mac clipboard | none |
 | Lima guest agent (K7) | **OK** | the Mac dials the guest; the guest can only make the Mac bind `127.0.0.1` ports 1024-9999. Residual: a guest can crash the host agent | none |
+| SSH over vsock (bridge 1) | **OK** | transport only: the Mac's host agent dials guest `vsock::22` (same `sshd`, same auth, host→guest direction unchanged) | none |
 
 No NOK: every path is closed, unreachable from the VM, or accepted with its reason written down.
 
@@ -235,6 +236,16 @@ vm-up and `den doctor` read what VM commands print. Checked 2026-11-20: no `eval
 
 **Residual: denial of service.** The host agent accepts gRPC messages up to 2 GiB (`pkg/guestagent/api/client/client.go`), and it opens one listener per announced port. A guest can exhaust the host agent's memory or file descriptors. That stops port forwarding and VM management, not the Mac. No Lima setting removes it.
 
+### SSH over AF_VSOCK (bridge 1): transport only
+
+**What changed (2026-12-14):** `/etc/systemd/system/ssh.socket.d/vsock.conf` adds `ListenStream = vsock::22` alongside TCP 22 (new VMs via `vm/lima-dev.yaml`, existing VMs via `vm/guest-heal.sh`). Lima (>= 2.0, `vz`) detects guest vsock port 22 and proxies the Mac's local SSH port to `vsock:22` instead of gvisor's port forwarder [6].
+
+**Security:** transport only. It uses the same `sshd`, the same key auth (`ssh.forwardAgent: false`), and the same host→guest direction: the Mac's host agent dials guest `vsock:22`, and no new path opens from the VM to the Mac.
+
+**Expected effect:** Lima's localhost `iperf3` benchmark (M4 Max, Lima 2.0.0-alpha.2) measured SSH with vsock at **6.32 Gbits/sec** vs **5.37 Gbits/sec** for GRPC and **4.06 Gbits/sec** for SSH without vsock [7].
+
+**Opt-out:** set `LIMA_SSH_OVER_VSOCK=false` (or `.ssh.overVsock: false` on Lima >= 2.0.2) on the Mac [8], or delete `/etc/systemd/system/ssh.socket.d/vsock.conf` in the guest and run `den vm restart`.
+
 ### VS Code window (K1): accepted risk
 
 **What we accept:** while a VS Code window is open on a VM folder, the VM can run a command as you on the Mac. Closing the window closes the path.
@@ -333,3 +344,6 @@ flowchart LR
 3. VSCodium issue 2480 and PR 2487 (`commands.filters`): <https://github.com/VSCodium/vscodium/issues/2480>, <https://github.com/VSCodium/vscodium/pull/2487>
 4. Lima, "Default user-mode network": <https://lima-vm.io/docs/config/network/user/>
 5. Lima PR 5581, "vz: add networkOpts.hostLoopback": <https://github.com/lima-vm/lima/pull/5581>
+6. Lima PR 3979, "vz: add SSH over AF_VSOCK": <https://github.com/lima-vm/lima/pull/3979>
+7. Lima, "Port Forwarding" (Benchmarks): <https://lima-vm.io/docs/config/port/>
+8. Lima, "Environment Variables" (`LIMA_SSH_OVER_VSOCK`): <https://lima-vm.io/docs/config/environment-variables/>
