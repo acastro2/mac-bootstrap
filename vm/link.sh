@@ -18,6 +18,9 @@
 # no shell, no PTY, with a pinned EC2 host key. Bash 3.2 compatible.
 set -u
 
+# Lima's user services lack both the Session Manager plugin and Homebrew paths.
+export PATH="$PATH:$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin"
+
 LINK_CONFIG="$HOME/.config/den/link.env"
 LINK_SERVICES="$HOME/.config/den/services.conf"
 LINK_SSH_KEY="$HOME/.ssh/den-link-ed25519"
