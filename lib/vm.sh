@@ -854,7 +854,7 @@ den_vm_pair() {
 # ── Doctor ───────────────────────────────────────────────────────────
 # Returns 1 when the VM is expected (DEN_VM on) and is not Running.
 den_doctor_vm() {
-  local vm s out line disk port leak=0
+  local vm s out line disk port leak=0 rv rs rb
   den_config_load
   vm=${AGENT_VM:-}
   if [ "$(den_os)" != macos ]; then
@@ -893,6 +893,10 @@ den_doctor_vm() {
 docker info >/dev/null 2>&1 && echo docker=ok || echo docker=down
 docker compose version >/dev/null 2>&1 && echo compose=ok || echo compose=down
 rex server status >/dev/null 2>&1 && echo rex=ok || echo rex=down
+# Running server vs installed binary: a newer binary waits for a server restart.
+rs=$(rex api call server.version 2>/dev/null | sed -n 's/.*"rex_version":"\([^"]*\)".*/\1/p')
+rb=$(rex version 2>/dev/null | sed -n '1s/^rex //p')
+echo "rexver=${rs:-?} ${rb:-?}"
 systemctl --user is-active --quiet obsidian-sync.service && echo obsidian=ok || echo obsidian=down
 j=$(command -v jq 2>/dev/null || true)
 if [ -z "$j" ] && [ -x /home/linuxbrew/.linuxbrew/bin/jq ]; then j=/home/linuxbrew/.linuxbrew/bin/jq; fi
@@ -928,6 +932,20 @@ PROBE
       compose=*) printf 'vm: docker compose failed (fix: rerun den up --only=vm)\n' ;;
       rex=ok) printf 'vm: rex server OK\n' ;;
       rex=*) printf 'vm: rex server down (fix: den up --only=vm)\n' ;;
+      rexver=*)
+        rv=${line#rexver=}
+        rs=${rv%% *} rb=${rv#* }
+        if [ "$rs" = '?' ] || [ "$rb" = '?' ]; then
+          :
+        elif [ "$rs" != "$rb" ]; then
+          printf 'vm: rex server runs %s, binary is %s (restart to load: limactl shell %s -- systemctl --user restart rex.service; ends running programs)\n' "$rs" "$rb" "$vm"
+        else
+          case $rs in
+            0.0.*) printf 'vm: rex %s is pre-1.0: no resume rules (fix: den up --only=vm)\n' "$rs" ;;
+            *) printf 'vm: rex %s\n' "$rs" ;;
+          esac
+        fi
+        ;;
       obsidian=ok) printf 'vm: obsidian-sync OK\n' ;;
       obsidian=*) printf 'vm: obsidian-sync inactive (fix: limactl shell %s -- systemctl --user start obsidian-sync)\n' "$vm" ;;
       rc=ok) printf 'vm: claude-rc OK\n' ;;

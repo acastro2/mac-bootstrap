@@ -9,7 +9,9 @@ den_phase vm \
   --about "The Linux dev box: Docker, every key, Obsidian sync, the Rex server" \
   --os macos \
   --toggle DEN_VM \
-  --needs "brew"
+  --needs "brew" \
+  --lane vm \
+  --after secrets
 
 phase_vm() {
   local vm=${AGENT_VM:-}
@@ -308,6 +310,7 @@ vm_rex_server() {
     ui_info "rex server already running in $vm"
     return 0
   fi
+  den_lane_wait_for rex
   cli=$(den_vm_rex_cli) || cli=""
   if [ -z "$cli" ]; then
     ui_warn "Rex CLI not found; open Rex once, then run: den up --only=vm"

@@ -121,8 +121,11 @@ The VM is the dev box. The Mac keeps what needs the Mac.
 flowchart TD
   A[den up] --> P[Preflight: what can this machine do?<br/>sudo · network · 1Password · gh · disk]
   P --> H[Ask everything now<br/>sudo once · op · gh · ob · privacy panes]
-  H --> R[Phases, unattended, in order]
-  R --> D{each phase}
+  H --> R[Mac phases up to secrets]
+  R --> FG[Remaining Mac phases]
+  R -->|DEN_PARALLEL=1| VM[VM lane in background<br/>vm · vm-mcp · vm-backup · vm-harness]
+  FG & VM --> J[Join VM lane + print its log]
+  J --> D{each phase}
   D -->|needs met| OK[done]
   D -->|missing access| SK[skipped: reason + fix]
   D -->|error| FL[failed: reason + fix, run continues]
@@ -130,7 +133,7 @@ flowchart TD
   S --> F[den fix reruns only skipped and failed]
 ```
 
-The VM phase runs the same `den` inside the guest. It streams the Mac's checkout in first, so the guest always runs the same version as the Mac, with no push and no clone.
+With `DEN_PARALLEL=1` (the default), the VM phases run in one background lane after `secrets` while the remaining Mac phases finish, then join before the summary. The VM phase runs the same `den` inside the guest. It streams the Mac's checkout in first, so the guest always runs the same version as the Mac, with no push and no clone.
 
 ## Self-healing
 
@@ -146,6 +149,39 @@ A login agent, `io.mac-bootstrap.vm-up`, keeps the VM side working with nothing 
 | A Node upgrade breaks the browse link, or the Rex server, Docker or vault sync stops | within 5 minutes | `vm/guest-heal.sh` repairs it inside the VM. |
 
 `den vm down` is how you keep the VM off, because it turns the login agents off first. Logs: `den vm logs`.
+
+## Rex inside the den
+
+The `rex-config` phase (`lib/phases/55-rex-config.sh`) keeps the VM's Rex binary current and installs den's Rex config (`vm/rex/den.lua`). It runs only on Linux and is gated by `DEN_REX`.
+
+- **Upgrade:** checks `https://blob.superlogical.com/api/releases/rex/stable`, downloads the matching Linux tarball, checks its `sha256`, verifies `./rex version`, and swaps `~/.local/bin/rex` atomically. It never restarts the running Rex server. Restart when you are ready with `systemctl --user restart rex.service` (this ends running programs, and resume rules bring agents back).
+- **Config:** symlinks `~/.config/rex/den.lua` to `vm/rex/den.lua`, adds a guarded `pcall(require, "den")` block to `~/.config/rex/init.lua` without touching other lines, and validates with `~/.local/bin/rex config check`. Reload into a running server with `rex config reload`.
+
+### Palette actions
+
+All four actions live in category `den` and ship with no default key bindings.
+
+| Action | What it does |
+| --- | --- |
+| `den_open_project` | Picks a git repo under `~/Developer` and opens a shell window there (label: repo basename). |
+| `den_open_opencode` | Picks a git repo under `~/Developer` and opens a window running `opencode` in that directory. |
+| `den_open_claude` | Picks a git repo under `~/Developer` and opens a window running `claude` in that directory. |
+| `den_status` | Opens a shell window and runs `den` so the dashboard stays readable. |
+
+Bind any action to a key in `~/.config/rex/init.lua`:
+
+```lua
+rex.bind("cmd+shift+o", "den_open_project")
+```
+
+### Resume rules
+
+`vm/rex/den.lua` registers two `detect` resume rules so OpenCode sessions come back after a Rex restart:
+
+- `opencode-session`: matches `opencode -s <id>` (or `--session <id>`).
+- `opencode-session-dir`: matches `opencode -s <id> <dir>` for any directory under `~`.
+
+A plain `opencode` (new empty chat) is not matched. Claude Code uses Rex's built-in rule.
 
 ## Secrets: one Document
 
@@ -185,7 +221,7 @@ den never enables Developer Tools mode, never calls `tccutil`, and never edits t
 | --- | --- |
 | `DEN_MACOS_DEFAULTS` | Dock, key repeat, Finder and dark mode settings |
 | `DEN_TOUCHID_SUDO` | Touch ID for sudo |
-| `DEN_REX` | the Rex app, its skill, Rex Agent Restore |
+| `DEN_REX` | the Rex app, its skill, Rex Agent Restore, VM Rex config and upgrades |
 | `DEN_AGENTS` | the agent CLIs: a list (`opencode claude cortex`), or `0` to turn the phase off |
 | `DEN_OPENCODE_WEB` | the OpenCode web UI on the tailnet |
 | `DEN_VM` | the agent VM and its login agent |
@@ -210,6 +246,7 @@ Import checks every path in the archive, takes a snapshot of what it replaces, e
 - **`den doctor` shows host drift.** Something was installed outside the Brewfiles. Add it to the right Brewfile, or remove it with `den clean --host-drift`.
 - **Certificate or proxy errors.** Corporate TLS inspection (Cisco Umbrella, Secure Access, GSA). Drop the CA bundle at `~/.config/corporate-ca-bundle.pem`; the shell exports it to Node, Python, curl, git and the AWS SDKs.
 - **The VM is not coming back.** `den vm status`, then `den vm logs`. `den vm rebuild` starts over, and it asks you to type the VM name first.
+- **Typing in a VM Rex tab lags.** Run `bash vm/lag-probe.sh` on the Mac. It times each hop a keystroke crosses (SSH, the Rex API call, wakeup lag and CPU pressure in the guest) and changes nothing. In the VM, lag comes from agent load: at load 30 on 12 vCPUs (40-50% CPU pressure) a woken task waited up to 66 ms; at normal load, 3 ms. If the guest line is the slow one, close idle agents (`burn`) or give the VM more CPUs (`VM_CPUS` in `~/.config/den/local.env`).
 
 ## Working on den
 

@@ -11,7 +11,9 @@ den_phase vm-mcp \
   --about "the superlogical MCP in the VM's Claude Code, URL from the den bundle" \
   --os macos \
   --toggle DEN_VM \
-  --needs "secrets"
+  --needs "secrets" \
+  --lane vm \
+  --after packages
 
 phase_vm_mcp() {
   local vm=${AGENT_VM:-} mcp="" s="" word=""
