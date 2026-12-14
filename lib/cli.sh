@@ -791,8 +791,9 @@ den_cmd_sessions() {
   case $sub in
     export) den_cmd_sessions_export "$@" ;;
     import) den_cmd_sessions_import "$@" ;;
+    move) den_cmd_sessions_move "$@" ;;
     *)
-      den_die "usage: den sessions export | import <file> [--yes]"
+      den_die "usage: den sessions export | import <file> [--yes] | move <session> lima|ec2"
       ;;
   esac
 }
