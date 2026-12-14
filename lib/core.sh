@@ -13,6 +13,8 @@ DEN_PHASE_ABOUTS=()
 DEN_PHASE_OSES=()
 DEN_PHASE_TOGGLES=()
 DEN_PHASE_NEEDS=()
+DEN_PHASE_LANES=()
+DEN_PHASE_AFTERS=()
 DEN_PHASE_COUNT=0
 
 DEN_RESULT_PHASE=()
@@ -41,6 +43,8 @@ DEN_PROBE_SUDO=""
 DEN_PROBE_GH=""
 
 DEN_SUDO_KEEPALIVE_PID=""
+DEN_LANE_PID=""
+DEN_LANE_RESULTS_FILE=""
 
 den_die() {
   ui_err "$*"
@@ -85,7 +89,7 @@ den_config_load() {
 }
 
 den_phase() {
-  local name=${1:-} title="" about="" os=any toggle="" needs=""
+  local name=${1:-} title="" about="" os=any toggle="" needs="" lane="" after=""
   if [ -z "$name" ]; then
     den_die "den_phase: a name is required"
   fi
@@ -99,6 +103,8 @@ den_phase() {
       --os) os=${2:-}; shift 2 || den_die "den_phase $name: --os needs a value" ;;
       --toggle) toggle=${2:-}; shift 2 || den_die "den_phase $name: --toggle needs a value" ;;
       --needs) needs=${2:-}; shift 2 || den_die "den_phase $name: --needs needs a value" ;;
+      --lane) lane=${2:-}; shift 2 || den_die "den_phase $name: --lane needs a value" ;;
+      --after) after=${2:-}; shift 2 || den_die "den_phase $name: --after needs a value" ;;
       *) den_die "den_phase $name: unknown option $1" ;;
     esac
   done
@@ -115,6 +121,8 @@ den_phase() {
   DEN_PHASE_OSES[DEN_PHASE_COUNT]=$os
   DEN_PHASE_TOGGLES[DEN_PHASE_COUNT]=$toggle
   DEN_PHASE_NEEDS[DEN_PHASE_COUNT]=$needs
+  DEN_PHASE_LANES[DEN_PHASE_COUNT]=$lane
+  DEN_PHASE_AFTERS[DEN_PHASE_COUNT]=$after
   DEN_PHASE_COUNT=$((DEN_PHASE_COUNT + 1))
 }
 
@@ -251,6 +259,12 @@ den_selected_needs() {
 
 den_record() {
   local phase=$1 status=$2 seconds=$3 reason=${4:-} fix=${5:-} i=$DEN_RESULT_COUNT
+  if [ -n "${DEN_LANE_RESULTS_FILE:-}" ]; then
+    reason=$(printf '%s' "$reason" | tr '\t\n\r' '   ')
+    fix=$(printf '%s' "$fix" | tr '\t\n\r' '   ')
+    printf '%s\t%s\t%s\t%s\t%s\n' "$phase" "$status" "$seconds" "$reason" "$fix" >>"$DEN_LANE_RESULTS_FILE"
+    return 0
+  fi
   DEN_RESULT_PHASE[i]=$phase
   DEN_RESULT_STATUS[i]=$status
   DEN_RESULT_SECONDS[i]=$seconds
@@ -270,7 +284,26 @@ den_run_exit_code() {
   printf '0'
 }
 
+den_kill_tree() {
+  local pid=${1:-} sig=${2:-TERM} child children=""
+  [ -n "$pid" ] || return 0
+  children=$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$pid" '$2 == p {print $1}') || children=""
+  for child in $children; do
+    den_kill_tree "$child" "$sig"
+  done
+  kill "-$sig" "$pid" 2>/dev/null || true
+}
+
+den_lane_stop() {
+  if [ -n "${DEN_LANE_PID:-}" ]; then
+    den_kill_tree "$DEN_LANE_PID" TERM
+    wait "$DEN_LANE_PID" 2>/dev/null || true
+    DEN_LANE_PID=""
+  fi
+}
+
 den_runtime_cleanup() {
+  den_lane_stop
   den_sudo_keepalive_stop
   if [ -n "${DEN_RUNTIME:-}" ] && [ -d "$DEN_RUNTIME" ]; then
     rm -rf "$DEN_RUNTIME"
@@ -763,16 +796,175 @@ den_run_one() {
   return 0
 }
 
+# ── Background lane (VM phases) ──────────────────────────────────────
+# VM phase dependencies on foreground Mac phases (verified against lib/phases/):
+# - vm (70): packages (limactl, jq), appdir (app locations), app-clis
+#   (~/.local/bin/browse, ~/.local/bin/code), sudo-touchid (last phase that
+#   calls brew — avoids Homebrew lock contention), ssh (~/.ssh/config, which
+#   den_vm_ssh_include also rewrites), secrets (~/.config/zsh/.api-keys.zsh,
+#   which vm_sync_keys copies into the VM). Note: vm_rex_server also looks for
+#   Rex.app (52-rex), which only warns if absent on a brand-new Mac and is
+#   reached only after VM create/provision finishes.
+# - vm-mcp (72): packages (limactl, jq), vm (VM Running + Claude Code in guest).
+# - vm-backup (74): packages (restic, jq); secrets loaded in preflight.
+# - vm-harness (76): packages (limactl, mkcert), vm (VM Running), harness (56,
+#   shares mkcert CA and ~/.config/harness/passkey.json).
+# Earliest safe start point for the vm lane: after `secrets` (46). vm-harness
+# declares `--after harness` and waits on the foreground marker before running.
+
+den_lane_wait_for() {
+  local phase=${1:-} marker="$DEN_RUNTIME/done/$1" fg_done="$DEN_RUNTIME/done/_fg_done"
+  local waited=0 timeout=${DEN_LANE_WAIT_TIMEOUT:-1800}
+  [ -n "$phase" ] || return 0
+  while [ ! -f "$marker" ] && [ ! -f "$fg_done" ]; do
+    if [ "$waited" -ge "$timeout" ]; then
+      ui_warn "lane wait timed out after ${timeout}s for phase $phase"
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+den_lane_worker() {
+  local results=$1 idx after
+  shift
+  if [ "${DEN_UI:-}" = gum ]; then
+    DEN_UI=ansi
+    export DEN_UI
+  fi
+  DEN_PHASE_STATUS_FILE="$DEN_RUNTIME/phase-status-lane-vm"
+  DEN_LANE_RESULTS_FILE="$results"
+  export DEN_PHASE_STATUS_FILE DEN_LANE_RESULTS_FILE
+  for idx in "$@"; do
+    after=${DEN_PHASE_AFTERS[$idx]}
+    if [ -n "$after" ]; then
+      den_lane_wait_for "$after"
+    fi
+    den_run_one "$idx"
+  done
+}
+
+den_lane_start() {
+  local log=$1 results=$2
+  shift 2
+  ui_info "VM phases running in the background (log: $log)"
+  ( den_lane_worker "$results" "$@" ) </dev/null >"$log" 2>&1 &
+  DEN_LANE_PID=$!
+}
+
+den_lane_merge_results() {
+  local results_file=$1
+  shift
+  local i idx n=$DEN_RESULT_COUNT
+  local m_seen=() m_status=() m_secs=() m_reason=() m_fix=()
+  for ((i = 0; i < n; i++)); do
+    idx=$(den_phase_index "${DEN_RESULT_PHASE[$i]}") || continue
+    m_seen[idx]=1
+    m_status[idx]=${DEN_RESULT_STATUS[$i]}
+    m_secs[idx]=${DEN_RESULT_SECONDS[$i]}
+    m_reason[idx]=${DEN_RESULT_REASON[$i]}
+    m_fix[idx]=${DEN_RESULT_FIX[$i]}
+  done
+
+  local tab=$'\t' line rest phase status secs reason fix
+  if [ -f "$results_file" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      phase=${line%%"$tab"*}; rest=${line#*"$tab"}
+      status=${rest%%"$tab"*}; rest=${rest#*"$tab"}
+      secs=${rest%%"$tab"*}; rest=${rest#*"$tab"}
+      reason=${rest%%"$tab"*}; fix=${rest#*"$tab"}
+      idx=$(den_phase_index "$phase") || continue
+      m_seen[idx]=1
+      m_status[idx]=$status
+      m_secs[idx]=${secs:-0}
+      m_reason[idx]=$reason
+      m_fix[idx]=$fix
+    done <"$results_file"
+  fi
+
+  for idx in "$@"; do
+    if [ -z "${m_seen[$idx]:-}" ]; then
+      m_seen[idx]=1
+      m_status[idx]=failed
+      m_secs[idx]=0
+      m_reason[idx]="background lane exited"
+      m_fix[idx]="den up --only=${DEN_PHASE_NAMES[$idx]}"
+    fi
+  done
+
+  DEN_RESULT_PHASE=()
+  DEN_RESULT_STATUS=()
+  DEN_RESULT_SECONDS=()
+  DEN_RESULT_REASON=()
+  DEN_RESULT_FIX=()
+  DEN_RESULT_COUNT=0
+  for ((i = 0; i < DEN_PHASE_COUNT; i++)); do
+    if [ -n "${m_seen[$i]:-}" ]; then
+      den_record "${DEN_PHASE_NAMES[$i]}" "${m_status[$i]}" "${m_secs[$i]}" "${m_reason[$i]}" "${m_fix[$i]}"
+    fi
+  done
+}
+
 den_run() {
   local i t0 t1
+  local lane_indices=() lane_count=0 start_after="" lane_started=0
+  local lane_log="" lane_results=""
   DEN_RUN_STARTED=$(den_now)
   t0=$(date +%s)
-  for ((i = 0; i < DEN_PHASE_COUNT; i++)); do
-    if ! den_phase_selected "$i"; then
-      continue
+
+  if [ "$DEN_DRY_RUN" != 1 ] && den_toggle_on DEN_PARALLEL; then
+    for ((i = 0; i < DEN_PHASE_COUNT; i++)); do
+      if [ "${DEN_PHASE_LANES[$i]}" = vm ] && den_phase_selected "$i"; then
+        lane_indices[lane_count]=$i
+        lane_count=$((lane_count + 1))
+      fi
+    done
+  fi
+
+  if [ "$lane_count" -eq 0 ]; then
+    for ((i = 0; i < DEN_PHASE_COUNT; i++)); do
+      if ! den_phase_selected "$i"; then
+        continue
+      fi
+      den_run_one "$i"
+    done
+  else
+    mkdir -p "$DEN_RUNTIME/done"
+    lane_log="$DEN_RUNTIME/lane-vm.log"
+    lane_results="$DEN_RUNTIME/lane-vm.results"
+    start_after=${DEN_PHASE_AFTERS[${lane_indices[0]}]}
+    if [ -z "$start_after" ]; then
+      den_lane_start "$lane_log" "$lane_results" "${lane_indices[@]}"
+      lane_started=1
     fi
-    den_run_one "$i"
-  done
+    for ((i = 0; i < DEN_PHASE_COUNT; i++)); do
+      if [ "${DEN_PHASE_LANES[$i]}" = vm ]; then
+        continue
+      fi
+      if den_phase_selected "$i"; then
+        den_run_one "$i"
+      fi
+      : >"$DEN_RUNTIME/done/${DEN_PHASE_NAMES[$i]}"
+      if [ "$lane_started" = 0 ] && [ "${DEN_PHASE_NAMES[$i]}" = "$start_after" ]; then
+        den_lane_start "$lane_log" "$lane_results" "${lane_indices[@]}"
+        lane_started=1
+      fi
+    done
+    : >"$DEN_RUNTIME/done/_fg_done"
+    if [ "$lane_started" = 0 ]; then
+      den_lane_start "$lane_log" "$lane_results" "${lane_indices[@]}"
+      lane_started=1
+    fi
+    wait "$DEN_LANE_PID" 2>/dev/null || true
+    DEN_LANE_PID=""
+    if [ -s "$lane_log" ]; then
+      cat "$lane_log"
+    fi
+    den_lane_merge_results "$lane_results" "${lane_indices[@]}"
+  fi
+
   t1=$(date +%s)
   DEN_RUN_SECONDS=$((t1 - t0))
   if [ "$DEN_RUN_SECONDS" -lt 0 ]; then

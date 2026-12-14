@@ -9,7 +9,9 @@ den_phase vm \
   --about "The Linux dev box: Docker, every key, Obsidian sync, the Rex server" \
   --os macos \
   --toggle DEN_VM \
-  --needs "brew"
+  --needs "brew" \
+  --lane vm \
+  --after secrets
 
 phase_vm() {
   local vm=${AGENT_VM:-}
