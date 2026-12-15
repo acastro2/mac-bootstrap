@@ -950,6 +950,79 @@ den_ec2_provision_cmd() {
   fi
 }
 
+den_ec2_snapshot_cmd() {
+  local dry=0 description="" script out line volume="" snapshot=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run) dry=1 ;;
+      --description) shift; [ $# -gt 0 ] || den_die "--description needs a value"; description=$1 ;;
+      *) den_die "usage: den vm snapshot ec2 [--dry-run] [--description TEXT]" ;;
+    esac
+    shift
+  done
+  den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
+  den_ec2_verify || den_die "$DEN_EC2_ERR"
+  case $KV_STATE in
+    running|stopped) ;;
+    *) den_die "instance $DEN_EC2_INSTANCE_ID is $KV_STATE; snapshot needs a running or stopped instance" ;;
+  esac
+  script=$(cat <<'REMOTE'
+p=$1
+r=$2
+iid=$3
+dry=$4
+desc=$5
+export AWS_PAGER=""
+export PATH="$PATH:$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin"
+if ! command -v aws >/dev/null 2>&1; then
+  printf 'error=aws CLI is not installed\n'; exit 0
+fi
+q="Reservations[0].Instances[0]"
+root=$(aws --profile "$p" --region "$r" ec2 describe-instances --instance-ids "$iid" --query "$q.RootDeviceName" --output text 2>&1) || {
+  printf 'error=%s\n' "$(printf '%s' "$root" | tr '\n\t' '  ' | cut -c1-300)"; exit 0; }
+vols=$(aws --profile "$p" --region "$r" ec2 describe-instances --instance-ids "$iid" --query "$q.BlockDeviceMappings[?DeviceName!='$root'].Ebs.VolumeId" --output text 2>&1) || {
+  printf 'error=%s\n' "$(printf '%s' "$vols" | tr '\n\t' '  ' | cut -c1-300)"; exit 0; }
+set -- $vols
+[ $# -eq 1 ] || { printf 'error=found %s non-root volumes; pass a single data volume setup\n' "$#"; exit 0; }
+vol=$1
+enc=$(aws --profile "$p" --region "$r" ec2 describe-volumes --volume-ids "$vol" --query 'Volumes[0].Encrypted' --output text 2>&1) || {
+  printf 'error=%s\n' "$(printf '%s' "$enc" | tr '\n\t' '  ' | cut -c1-300)"; exit 0; }
+enc=$(printf '%s' "$enc" | tr 'A-Z' 'a-z')
+[ "$enc" = true ] || { printf 'error=data volume %s is not encrypted\n' "$vol"; exit 0; }
+printf 'volume=%s\n' "$vol"
+if [ "$dry" = 1 ]; then
+  printf 'dry_run=1\n'
+  exit 0
+fi
+[ -n "$desc" ] || desc="den ec2 manual snapshot $(date -u +%Y%m%dT%H%M%SZ)"
+if ! snap=$(aws --profile "$p" --region "$r" ec2 create-snapshot --volume-id "$vol" --description "$desc" \
+  --tag-specifications 'ResourceType=snapshot,Tags=[{Key=CreatedBy,Value=den-ec2-snapshot}]' \
+  --query SnapshotId --output text 2>&1); then
+  printf 'error=%s\n' "$(printf '%s' "$snap" | tr '\n\t' '  ' | cut -c1-300)"; exit 0
+fi
+printf 'snapshot=%s\n' "$(printf '%s' "$snap" | tr -d '[:space:]')"
+REMOTE
+)
+  if ! out=$(den_ec2_aws_run "$script" "$DEN_AWS_PROFILE" "$DEN_AWS_REGION" "$DEN_EC2_INSTANCE_ID" "$dry" "$description"); then
+    den_die "$(den_ec2_aws_run_err)"
+  fi
+  while IFS= read -r line; do
+    case $line in
+      error=*) den_die "EC2 snapshot failed: ${line#error=}" ;;
+      volume=*) volume=${line#volume=} ;;
+      snapshot=*) snapshot=${line#snapshot=} ;;
+    esac
+  done <<<"$out"
+  [ -n "$volume" ] || den_die "EC2 snapshot: could not find the data volume"
+  if [ "$dry" = 1 ]; then
+    ui_ok "EC2 snapshot plan checked: volume $volume (encrypted non-root data volume); no snapshot created"
+    return 0
+  fi
+  [ -n "$snapshot" ] || den_die "EC2 snapshot returned no snapshot id"
+  ui_ok "EC2 data volume snapshot created: $snapshot (from $volume)"
+  return 0
+}
+
 den_ec2_cmd() {
   local sub=${1:-}
   if [ $# -gt 0 ]; then
@@ -961,9 +1034,10 @@ den_ec2_cmd() {
     restart) den_ec2_restart "$@" ;;
     replace) den_ec2_replace "$@" ;;
     provision) den_ec2_provision_cmd "$@" ;;
+    snapshot) den_ec2_snapshot_cmd "$@" ;;
     shell) den_ec2_shell "$@" ;;
     status) den_ec2_status "$@" ;;
-    *) den_die "usage: den vm up|down|restart|replace|provision|shell|status ec2" ;;
+    *) den_die "usage: den vm up|down|restart|replace|provision|snapshot|shell|status ec2" ;;
   esac
 }
 

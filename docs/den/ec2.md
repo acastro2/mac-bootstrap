@@ -222,8 +222,11 @@ ProxyCommand and is not reachable; always use the alias.
 
 ## Commands
 
-`den vm` keeps Lima as the default. Every command below only acts when `ec2`
-is named:
+`den vm` keeps Lima as the default. The provider-neutral registry and
+`den vm list` / `den vm <verb> <name>` interface is documented in
+[workstation.md](workstation.md); `local` is the built-in Lima workstation and
+`ec2` is the built-in EC2 workstation. Every EC2 command below only acts when
+`ec2` is named (or its registered workstation name):
 
 ```sh
 den vm up ec2                    # explicit start, den link up, wait for running and ssh
@@ -234,6 +237,7 @@ den vm shell ec2                 # exec ssh -o ForwardAgent=no den-ec2
 den vm restart ec2               # stop, wait stopped, start again
 den vm down ec2                  # disable bridge, den link down, stop-instances (never terminate)
 den vm replace ec2 --dry-run     # validate AWS/volume plan only; no changes
+den vm snapshot ec2 [--dry-run] # create an EBS snapshot of the encrypted data volume
 den vm replace ec2 --yes         # fresh instance around the same data volume
 ```
 

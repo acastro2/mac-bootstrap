@@ -98,6 +98,9 @@ Usage:
   den clean [--dry-run] [--host-drift] [--yes]
                             remove only what den declares; snapshot first
   den registry list | check  managed install registry (lib/registry.sh)
+  den vm list [ls]          list workstations: name, provider, alias, state, capabilities
+  den vm <verb> <name> [args]
+                            run a verb on a Lima or EC2 workstation (lib/workstation.sh)
   den vm up|down|status|shell|restart|replace [ec2]
                             the Lima agent VM, or EC2 when ec2 is named (lib/vm.sh)
   den vm logs|rebuild|obsidian-sync|pair
@@ -221,12 +224,15 @@ EOF
       ;;
     vm)
       cat <<'EOF'
+den vm list|ls
+den vm <verb> <name> [args]
 den vm up|down|status|shell|restart|replace [ec2]
 den vm logs|rebuild|obsidian-sync|pair
 
-Manages the Lima agent VM, the EC2 VM (ec2), and the vm-up login agent
-(lib/vm.sh). `down` stops the login agent and Lima autostart before the VM, so
-nothing restarts it. `restart` is `down` then `up`.
+Manages registered workstations (~/.config/den/workstations), the Lima agent
+VM (local), the EC2 VM (ec2), and the vm-up login agent (lib/vm.sh and
+lib/workstation.sh). `down` stops the login agent and Lima autostart before
+the VM, so nothing restarts it. `restart` is `down` then `up`.
 EOF
       ;;
     link)

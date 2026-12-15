@@ -379,6 +379,15 @@ provisions one private Ubuntu 24.04 ARM64 instance (example type
 behavior `stop`). den never creates or terminates instances, never forwards an
 SSH agent and opens no public ports.
 
+- **Workstation providers:** `lib/workstation.sh` resolves named workstations
+  from `~/.config/den/workstations/<name>.env` (data only, never sourced) with
+  built-ins `local` (Lima) and `ec2`. Capabilities are explicit per provider
+  (`lima`: up/down/restart/shell/status/logs/rebuild/backup/restore/pair;
+  `ec2`: up/down/restart/replace/provision/snapshot/shell/status). `den vm list` lists
+  them; `den vm <verb> <name>` dispatches through `lib/providers/<provider>.sh`
+  and fails clearly when a provider lacks a verb. Existing `den vm` and
+  `den vm ... ec2` commands stay compatible. Contract:
+  [workstation.md](workstation.md), [ec2.md](ec2.md).
 - **Mac access mode:** `DEN_EC2_ACCESS=mac-ssm` in the Mac's 0600
   `~/.config/den/link.env` runs AWS CLI calls on the Mac and lets `den desktop
   up|down|status` own a user SSM tunnel on Mac `127.0.0.1:43226` to EC2 private
