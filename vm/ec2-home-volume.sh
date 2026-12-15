@@ -83,6 +83,8 @@ resolve_device() { # resolve_device SPEC -> prints /dev/...
 root_disk() {
   local src pk
   src=$(findmnt -n -o SOURCE / | head -n 1)
+  [ -n "$src" ] || return 0
+  src=$(readlink -f -- "$src" 2>/dev/null || printf '%s' "$src")
   pk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1 || true)
   if [ -n "$pk" ]; then
     printf '/dev/%s' "$pk"
@@ -192,7 +194,7 @@ cmd_status() {
 }
 
 cmd_init() {
-  local dev="" confirm=0 force=0 fstype disk rootdisk
+  local dev="" orig_dev confirm=0 force=0 fstype pttype children mounts devtype disk rootdisk
   while [ $# -gt 0 ]; do
     case $1 in
       --yes) confirm=1 ;;
@@ -205,16 +207,40 @@ cmd_init() {
   [ -n "$dev" ] || die "init needs DEVICE"
   [ "$confirm" = 1 ] || die "init formats a disk; re-run with --yes"
   [ "$(id -u)" = 0 ] || command -v sudo >/dev/null 2>&1 || die "run as root"
-  if findmnt -n -S "$dev" >/dev/null 2>&1; then
-    die "$dev is mounted elsewhere; unmount it first"
-  fi
-  disk=$(device_disk "$dev")
+
+  # Canonicalize first so symlinks and /dev/disk/by-id links cannot bypass
+  # block-device or root-disk checks.
+  orig_dev=$dev
+  dev=$(readlink -f -- "$orig_dev" 2>/dev/null || true)
+  [ -n "$dev" ] && [ -b "$dev" ] || die "$orig_dev (${dev:-unresolved}) is not a block device"
+
   rootdisk=$(root_disk)
-  [ "$disk" != "$rootdisk" ] || die "refusing to format the root disk ($rootdisk)"
+  [ -n "$rootdisk" ] || die "cannot determine root disk"
+  disk=$(device_disk "$dev")
+  disk=$(readlink -f -- "$disk" 2>/dev/null || printf '%s' "$disk")
+  if [ "$dev" = "$rootdisk" ] || [ "$disk" = "$rootdisk" ]; then
+    die "refusing to format the root disk ($rootdisk)"
+  fi
+
+  devtype=$(lsblk -dn -o TYPE "$dev" 2>/dev/null | head -n 1 || true)
+  [ "$devtype" = disk ] || die "$dev is not a whole disk (type: ${devtype:-unknown})"
+
+  if ! mounts=$(lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null); then
+    die "cannot inspect mount state of $dev"
+  fi
+  mounts=$(printf '%s\n' "$mounts" | grep -v '^[[:space:]]*$' || true)
+  if [ -n "$mounts" ] || findmnt -n -S "$dev" >/dev/null 2>&1; then
+    die "$dev (or a partition on it) is mounted; unmount it first"
+  fi
+
   fstype=$(blkid_get -s TYPE -o value "$dev" 2>/dev/null || true)
-  if [ -n "$fstype" ]; then
-    [ "$force" = 1 ] || die "$dev already has filesystem $fstype (use mount for an existing data volume, or --force to wipe)"
-    say "wiping existing filesystem on $dev (--force)"
+  pttype=$(blkid_get -s PTTYPE -o value "$dev" 2>/dev/null || true)
+  children=$(lsblk -rno NAME "$dev" 2>/dev/null | sed '1d' | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+  if [ -n "$fstype" ] || [ -n "$pttype" ] || [ -n "$children" ]; then
+    if [ "$force" != 1 ]; then
+      die "$dev is not empty (filesystem=${fstype:-none}, partition_table=${pttype:-none}, children=${children:-none}; use mount for an existing data volume, or --force to wipe)"
+    fi
+    say "wiping existing filesystem/signatures on $dev (--force)"
     run_root wipefs -a "$dev" >/dev/null
   fi
   say "formatting $dev ext4 label $LABEL"

@@ -475,7 +475,10 @@ cmd_run() {
   fi
   prev_boot=$(read_state boot-id)
   if [ "$prev_boot" != "$boot" ]; then
-    if ! write_state boot-id "$boot" || ! write_last_busy "$now"; then
+    # Write last-busy before boot-id so a failure between the two writes leaves
+    # the next run seeing a new boot (and keeping) instead of pairing the new
+    # boot-id with a stale last-busy from a previous boot.
+    if ! write_last_busy "$now" || ! write_state boot-id "$boot"; then
       say "keep: new boot, but state is not writable"
       log_line "keep: new boot, state not writable"
       return 0
