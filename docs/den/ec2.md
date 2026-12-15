@@ -419,6 +419,7 @@ file every 10 seconds: no ssh call, no log line and no state file is written.
 | --- | --- |
 | `code .` from EC2 | EC2 writes an absolute path to `~/.local/state/vm-open/requests`; the Mac validates it, limits the rate, logs it, and opens VS Code Remote-SSH with `vscode-remote://ssh-remote+den-ec2<path>` |
 | Paired browser | Local forward tunnel: `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988 den-ec2` with `ControlMaster=no` makes the Mac browser reach the EC2 browse relay on loopback 19988. When the marker is enabled, `vm-up.sh` stops a local `browse serve` listener so the forward can bind, and `ensure_relay` does not restart it. `--provision` installs `browse-relay.service` on EC2; pair the browser on EC2 once, and its state persists on the persistent home volume. Den does not copy the Mac relay token or any raw credential to EC2 |
+| Dev server ports | `vm/ec2-port-mirror.sh` (started by the EC2 bridge loop) watches `rex -S den-ec2 events --json --all` for `terminal.ports_changed`/`block_closed` events and keeps one `rex forward new -L 127.0.0.1:<port>:127.0.0.1:<port>` per open EC2 port in `1024-9999`. It skips `19988` and any port already held on the Mac; no polling. High ports or unusual ports need an explicit `ssh -fN -L` forward. |
 | Rex SSH | Rex connects with `ssh://den-ec2`. `--provision` tries `rex server install ssh://den-ec2 --label ec2 --yes`; if the CLI is absent, add the remote host by hand |
 
 `den vm down ec2` disables the marker first. `vm/vm-up.sh` owns its bridge
@@ -541,6 +542,7 @@ sudo /usr/local/lib/den/ec2-idle.sh check
 | `vm/ec2-provision.sh` | Opt-in guest setup on EC2; Docker, code inbox, browse relay, idle timer; no privilege/kernel/credential copy |
 | `vm/browse-relay.service` | EC2 user service running `browse serve` on loopback 19988 |
 | `vm/ec2-bridge.sh` | Enables/disables/shows the Mac bridge marker for `vm-up.sh`; no PID-file kills |
+| `vm/ec2-port-mirror.sh` | Rex event-driven EC2 dev-port mirror `1024-9999` on Mac loopback; skips 19988 and busy local ports |
 | `vm/vm-up.sh` | Runs opt-in EC2 code inbox and browse local forward loops; idle when opted out |
 | `vm/ec2-idle.sh` | Decision rule, precise activity detection, boot reset, identity guard, dry check, guarded poweroff |
 | `vm/den-ec2-idle.service` | systemd oneshot running `/usr/local/lib/den/ec2-idle.sh run` |

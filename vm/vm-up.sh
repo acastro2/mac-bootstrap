@@ -424,9 +424,11 @@ open_bridge() {
 # exists (den vm up ec2 --bridge), the Mac opens connections to EC2 over
 # `ssh den-ec2` (SSM tunnel in Lima): a local forward from Mac 19988 to the
 # EC2 browse relay for the paired browser and a code . request stream that
-# opens VS Code. No agent forwarding, no public ports, no credential files
-# copied. With no marker this loop only tests for the file every 10 s and
-# writes nothing.
+# opens VS Code. It also runs ec2-port-mirror.sh, an event-driven port mirror
+# driven by Rex ports_changed events: EC2 dev ports 1024-9999 are forwarded to
+# the Mac, skipping 19988 and any port with a busy local listener. No agent
+# forwarding, no public ports, no credential files copied. With no marker this
+# loop only tests for the file every 10 s and writes nothing.
 ec2_watch_loop() {
   local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line
   trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${marker_pid:-}" ] && kill "$marker_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
@@ -525,8 +527,9 @@ ec2_release_local_relay() {
 }
 
 ec2_bridge_loop() {
-  local tunnel_pid="" watch_pid="" sleep_pid="" tunnel_next=0 now was_enabled=0
-  trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
+  local tunnel_pid="" watch_pid="" ports_pid="" sleep_pid="" tunnel_next=0 ports_next=0 now was_enabled=0
+  local ports_host="${DEN_EC2_REX_HOST:-$EC2_SSH}"
+  trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; if [ -n "${ports_pid:-}" ]; then kill "$ports_pid" 2>/dev/null || true; wait "$ports_pid" 2>/dev/null || true; fi; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
     if [ -f "$EC2_MARKER" ]; then
       was_enabled=1
@@ -548,6 +551,27 @@ ec2_bridge_loop() {
         ec2_watch_loop &
         watch_pid=$!
       fi
+      if [ -n "$ports_pid" ] && ! kill -0 "$ports_pid" 2>/dev/null; then
+        wait "$ports_pid" 2>/dev/null || true
+        ports_pid=""
+        ports_next=$((now + 60))
+        log "ec2: port mirror exited; restart no sooner than 60s"
+      fi
+      if [ -z "$ports_pid" ] && [ "$now" -ge "$ports_next" ]; then
+        if [ ! -x "$HERE/ec2-port-mirror.sh" ] || [ ! -x "$REX_CLI" ] || ! command -v jq >/dev/null 2>&1; then
+          if [ "$(state_get ec2-ports.warned)" != 1 ]; then
+            log "ec2: port mirror not started: jq, REX_CLI, or ec2-port-mirror.sh missing"
+            state_set ec2-ports.warned 1
+          fi
+        else
+          DEN_EC2_REX_HOST="$ports_host" EC2_SSH="$EC2_SSH" \
+            VM_UP_STATE_DIR="$STATE" REX_CLI="$REX_CLI" \
+            "$HERE/ec2-port-mirror.sh" </dev/null >>"$STATE/ec2-port-mirror.log" 2>&1 &
+          ports_pid=$!
+          ports_next=$((now + 60))
+          log "ec2: port mirror started"
+        fi
+      fi
     elif [ "$was_enabled" = 1 ]; then
       was_enabled=0
       if [ -n "$watch_pid" ]; then
@@ -561,7 +585,15 @@ ec2_bridge_loop() {
         tunnel_pid=""
         log "ec2: bridge stopped"
       fi
+      if [ -n "$ports_pid" ]; then
+        kill "$ports_pid" 2>/dev/null || true
+        wait "$ports_pid" 2>/dev/null || true
+        ports_pid=""
+        log "ec2: port mirror stopped"
+      fi
       tunnel_next=0
+      ports_next=0
+      state_set ec2-ports.warned ""
     fi
     sleep 10 &
     sleep_pid=$!

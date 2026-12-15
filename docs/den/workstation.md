@@ -110,7 +110,7 @@ same CLI and SSH alias.
 | Replacement | no `replace` yet; `rebuild` creates a new VM and loses VM data unless backed up | `den vm replace ec2` snapshots the data volume, launches a fresh instance around it, and leaves old stopped for rollback; `den vm snapshot ec2` creates an on-demand EBS snapshot |
 | Connection | `lima-agent` alias / vsock | `den-ec2` alias through SSM tunnel (Lima by default, or Mac `DEN_EC2_ACCESS=mac-ssm` via `den desktop`) |
 
-EC2 guest bootstrap is `vm/ec2-provision.sh` (Docker, code inbox,
+EC2 dev ports `1024-9999` are mirrored automatically on the Mac by `vm/ec2-port-mirror.sh` from Rex `ports_changed` events (browser relay `19988` excluded, local busy ports skipped; explicit `ssh -fN -L` for high ports). EC2 guest bootstrap is `vm/ec2-provision.sh` (Docker, code inbox,
 `browse-relay.service`, idle timer); home volume management is
 `vm/ec2-home-volume.sh`; replacement is `vm/ec2-replace.sh`. With
 `DEN_EC2_ACCESS=mac-ssm`, AWS CLI calls and the SSM tunnel run on the Mac and
