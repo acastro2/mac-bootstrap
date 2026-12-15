@@ -280,9 +280,11 @@ reconcile() {
   done
 }
 
-# One line of newline-delimited Rex event JSON -> P/C records:
-#   P<TAB>block_id<TAB>comma,separated,ports
-#   C<TAB>block_id
+# Parse either a Rex event JSON line (snapshot_bid="") or a
+# `rex block call -b ID ports` response (snapshot_bid=ID) into TSV records:
+#   P<TAB>block_id<TAB>comma,separated,ports   (complete: status == "ok")
+#   A<TAB>block_id<TAB>comma,separated,ports   (partial/other: add-only)
+#   C<TAB>block_id                             (block_closed)
 # shellcheck disable=SC2016  # jq expressions, not shell expansion.
 EVENT_JQ='
   def okport:
@@ -291,23 +293,33 @@ EVENT_JQ='
     | select((.address // "") as $a | ($a == "127.0.0.1" or $a == "0.0.0.0" or $a == "localhost"))
     | (.port | tostring);
   def ports_csv:
-    map(select(type == "object") | okport) | unique | join(",");
-  if (.type? == "session_event" and .payload.event.type? == "block_event" and .payload.event.payload.name? == "ports_changed") then
-    ["P", (.payload.event.payload.block_id // ""), ((.payload.event.payload.payload.ports // []) | ports_csv)]
+    if type == "array" then map(select(type == "object") | okport) | unique | join(",") else "" end;
+  def ports_rec($bid; $body):
+    select(($bid // "") != "")
+    | [ (if (($body | type) == "object" and ($body.status // "") == "ok") then "P" else "A" end),
+        $bid,
+        (if ($body | type) == "object" then (($body.ports // []) | ports_csv) else "" end) ];
+  if $snapshot_bid != "" then
+    ports_rec($snapshot_bid; .)
+  elif (.type? == "session_event" and .payload.event.type? == "block_event" and .payload.event.payload.name? == "ports_changed") then
+    ports_rec(.payload.event.payload.block_id; (.payload.event.payload.payload // {}))
   elif (.type? == "session_event" and .payload.event.type? == "block_closed") then
-    ["C", (.payload.event.payload.block_id // "")]
+    select((.payload.event.payload.block_id // "") != "")
+    | ["C", .payload.event.payload.block_id]
   elif (.type? == "block_event" and .payload.name? == "ports_changed") then
-    ["P", ((.payload.block_id // .block_id // .payload.payload.block_id) // ""),
-      ((.payload.payload.ports // .payload.ports // .ports // []) | ports_csv)]
+    ports_rec((.payload.block_id // .block_id // .payload.payload.block_id);
+      (.payload.payload // .payload // .))
   elif (.type? == "block_closed") then
-    ["C", ((.payload.block_id // .block_id // .payload.payload.block_id) // "")]
+    ((.payload.block_id // .block_id // .payload.payload.block_id) // "") as $bid
+    | select($bid != "")
+    | ["C", $bid]
   else empty end
   | @tsv
 '
 
-handle_event() {
-  local line=$1 rec kind bid ports f
-  rec=$(printf '%s' "$line" | jq -r "$EVENT_JQ" 2>/dev/null) || return 0
+apply_ports_json() { # apply_ports_json JSON [SNAPSHOT_BID] [RECONCILE=1]
+  local line=$1 snapshot_bid=${2:-} do_reconcile=${3:-1} rec kind bid ports f
+  rec=$(printf '%s' "$line" | jq -r --arg snapshot_bid "$snapshot_bid" "$EVENT_JQ" 2>/dev/null) || return 0
   [ -n "$rec" ] || return 0
   while IFS=$'\t' read -r kind bid ports; do
     [ -n "$kind" ] || continue
@@ -316,12 +328,22 @@ handle_event() {
     case $kind in
       P)
         if [ -n "${ports:-}" ]; then
-          printf '%s\n' "$ports" | tr ',' '\n' | grep -E '^[0-9]+$' | sort -nu >"$f.tmp"
+          printf '%s\n' "$ports" | tr ',' '\n' | awk '/^[0-9]+$/' | sort -nu >"$f.tmp"
         else
           : >"$f.tmp"
         fi
         mv "$f.tmp" "$f"
         log "ports block $bid: ${ports:-none}"
+        ;;
+      A)
+        if [ -n "${ports:-}" ]; then
+          {
+            [ -f "$f" ] && cat "$f" 2>/dev/null || true
+            printf '%s\n' "$ports" | tr ',' '\n'
+          } | awk '/^[0-9]+$/' | sort -nu >"$f.tmp"
+          mv "$f.tmp" "$f"
+        fi
+        log "ports block $bid (partial): +${ports:-none}"
         ;;
       C)
         rm -f "$f" "$f.tmp" 2>/dev/null || true
@@ -331,8 +353,42 @@ handle_event() {
         continue
         ;;
     esac
-    reconcile
+    if [ "$do_reconcile" = 1 ]; then
+      reconcile
+    fi
   done <<<"$rec"
+}
+
+handle_event() {
+  apply_ports_json "$1" "" 1
+}
+
+snapshot() {
+  local ids id out f base seen nl=$'\n'
+  if ! ids=$("$REX_CLI" -S "$HOST" block ls --all -q 2>/dev/null); then
+    log "snapshot: block ls failed; keeping current state"
+    return 0
+  fi
+  seen=$nl
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    seen="${seen}$(block_state_name "$id")${nl}"
+    if out=$("$REX_CLI" -S "$HOST" block call -b "$id" ports 2>/dev/null); then
+      apply_ports_json "$out" "$id" 0
+    fi
+  done <<<"$ids"
+  for f in "$STATE"/block-*.ports; do
+    [ -f "$f" ] || continue
+    base=${f##*/}
+    case $seen in
+      *"$nl$base$nl"*) ;;
+      *)
+        rm -f "$f" "$f.tmp" 2>/dev/null || true
+        log "snapshot pruned gone block state $base"
+        ;;
+    esac
+  done
+  reconcile
 }
 
 cleanup() {
@@ -388,6 +444,7 @@ main() {
     "$REX_CLI" -S "$HOST" --timeout 10s events --json --all >"$FIFO" &
     events_pid=$!
     exec 3<"$FIFO"
+    snapshot
     while IFS= read -r line <&3; do
       [ -n "$line" ] || continue
       handle_event "$line"
