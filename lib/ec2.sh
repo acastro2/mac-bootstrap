@@ -253,7 +253,7 @@ den_ec2_lima_run() { # den_ec2_lima_run SCRIPT ARG...
   for a in "$@"; do
     cmd="$cmd $(den_ec2_shq "$a")"
   done
-  den_vm_to 30 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST" "$cmd" <<<"$script"
+  den_vm_to 30 ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no "$DEN_EC2_LIMA_HOST" "$cmd" <<<"$script"
 }
 
 den_ec2_mac_path() {
@@ -837,13 +837,13 @@ den_ec2_replace() {
   tmps=$(mktemp "${TMPDIR:-/tmp}/den-ec2-replace.XXXXXX") || den_die "cannot create temporary output file"
   if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
     den_ec2_mac_path
-    if ! den_vm_to 3600 bash -c "bash -s -- $rargs" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
+    if ! den_vm_to 3600 bash -c "bash -s -- $rargs --expected-instance-id $(den_ec2_shq "$DEN_EC2_INSTANCE_ID")" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
       rm -f "$tmps"
       den_die "EC2 replacement failed; old instance was not terminated (see log above)"
     fi
   else
-    if ! den_vm_to 3600 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST" \
-      "bash -s -- $rargs" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
+    if ! den_vm_to 3600 ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no "$DEN_EC2_LIMA_HOST" \
+      "bash -s -- $rargs --expected-instance-id $(den_ec2_shq "$DEN_EC2_INSTANCE_ID")" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
       rm -f "$tmps"
       den_die "EC2 replacement failed; old instance was not terminated (see log above)"
     fi
@@ -904,7 +904,7 @@ den_ec2_replace() {
       ui_warn "den link up failed after replacement; retry: den link up"
     fi
     while [ "$i" -lt 20 ]; do
-      keys=$(den_vm_to 15 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST" \
+      keys=$(den_vm_to 15 ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no "$DEN_EC2_LIMA_HOST" \
         "ssh-keyscan -T 5 -p 43222 127.0.0.1 2>/dev/null" 2>/dev/null || true)
       case $keys in *" ssh-"*) break ;; esac
       sleep 2
