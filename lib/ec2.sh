@@ -5,10 +5,11 @@
 # The Mac has no AWS CLI. Every AWS call runs in the Lima guest over
 # `ssh lima-agent`, with the link config read as data (never sourced). The
 # Mac reaches EC2 only through the preconfigured `den-ec2` SSH alias, which
-# goes through the SSM tunnel Lima holds on 127.0.0.1:43222. den never creates
-# or terminates instances, never forwards an SSH agent and never copies Mac
-# secrets (root CA private key, bulk API keys, AWS credentials) onto EC2.
-# `up` is the only path that starts an instance, and only when asked for `ec2`.
+# goes through the SSM tunnel Lima holds on 127.0.0.1:43222. den never forwards
+# an SSH agent and never copies Mac secrets (root CA private key, bulk API
+# keys, AWS credentials) onto EC2. `up` starts an existing instance; the
+# explicit `replace` command is the only path that launches a replacement and
+# keeps the old instance stopped unless --terminate-old is given.
 
 DEN_EC2_LINK_ENV_DEFAULT="$HOME/.config/den/link.env"
 DEN_EC2_SSH_HOST_DEFAULT="den-ec2"
@@ -481,7 +482,7 @@ REMOTE
     DEN_EC2_ERR="could not copy the den checkout into $host"
     return 1
   fi
-  ui_step "provisioning the EC2 guest (Docker, code inbox, idle timer; no privilege/kernel changes or credential copy)"
+  ui_step "provisioning the EC2 guest (Docker, code inbox, browse relay, idle timer; no privilege/kernel changes or credential copy)"
   cmd="env DEN_GUEST_DIR=$gdir DEN_VM_NAME=ec2 DEN_REPO_URL=$(den_ec2_shq "${REPO_URL:-}") DEN_EC2_EXPECTED_ID=$(den_ec2_shq "$DEN_EC2_INSTANCE_ID") bash -s"
   if ! den_vm_to 3600 ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no "$host" "$cmd" \
     <"$DEN_ROOT/vm/ec2-provision.sh"; then
@@ -526,6 +527,237 @@ den_ec2_link_cmd() { # den_ec2_link_cmd up|down
 }
 
 # ── den vm ... ec2 commands ──────────────────────────────────────────
+den_ec2_file_backup() { # den_ec2_file_backup FILE STAMP
+  local file=$1 stamp=$2
+  [ -e "$file" ] || return 0
+  cp -p "$file" "$file.bak.$stamp" || return 1
+  chmod 600 "$file.bak.$stamp" 2>/dev/null || true
+}
+
+den_ec2_link_env_set() { # den_ec2_link_env_set FILE KEY VALUE
+  local file=$1 key=$2 val=$3 dir tmp line found=0
+  dir=$(dirname "$file")
+  tmp=$(mktemp "$dir/.link.env.XXXXXX") || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+      "$key="*) printf '%s=%s\n' "$key" "$val"; found=1 ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done <"$file" >"$tmp"
+  [ "$found" = 1 ] || printf '%s=%s\n' "$key" "$val" >>"$tmp"
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$file"
+}
+
+den_ec2_ssh_config_set_host() { # den_ec2_ssh_config_set_host FILE ALIAS IP
+  local file=$1 alias=$2 ip=$3 tmp
+  tmp=$(mktemp "${file}.XXXXXX") || return 1
+  if awk -v host="$alias" -v ip="$ip" '
+    BEGIN { inblock = 0; done = 0 }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^Host[[:space:]]+/) {
+        n = split(line, a, /[[:space:]]+/)
+        inblock = 0
+        for (i = 2; i <= n; i++) if (a[i] == host) inblock = 1
+        print
+        next
+      }
+      if (inblock && line ~ /^HostName[[:space:]]+/ && !done) {
+        print "  HostName " ip
+        done = 1
+        next
+      }
+      print
+    }
+    END { exit(done ? 0 : 1) }
+  ' "$file" >"$tmp"; then
+    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+den_ec2_update_known_hosts() { # den_ec2_update_known_hosts KEYS STAMP
+  local keys=$1 stamp=$2 alias khfile tmp new
+  alias=$(ssh -G "$DEN_EC2_SSH_HOST" 2>/dev/null | awk '$1 == "hostkeyalias" {print $2; exit}')
+  [ -n "$alias" ] || alias=$DEN_EC2_SSH_HOST
+  khfile=$(ssh -G "$DEN_EC2_SSH_HOST" 2>/dev/null | awk '$1 == "userknownhostsfile" {print $2; exit}')
+  [ -n "$khfile" ] || khfile="$HOME/.ssh/known_hosts"
+  case $khfile in "~/"*) khfile="$HOME/${khfile#\~/}" ;; esac
+  new=$(printf '%s\n' "$keys" | awk -v alias="$alias" '
+    $2 ~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)$/ && $3 != "" {
+      print alias, $2, $3
+    }')
+  [ -n "$new" ] || return 1
+  tmp=$(mktemp "${khfile}.XXXXXX") || return 1
+  if [ -f "$khfile" ]; then
+    cp -p "$khfile" "$khfile.bak.$stamp" 2>/dev/null || true
+    grep -v "^${alias}[ ,]" "$khfile" >"$tmp" 2>/dev/null || true
+  fi
+  printf '%s\n' "$new" >>"$tmp"
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$khfile"
+}
+
+den_ec2_replace_probe_uuid() {
+  local out
+  out=$(den_ec2_ssh_run 25 bash -s -- <<'REMOTE' 2>/dev/null
+set -eu
+src=$(findmnt -n -o SOURCE /home/ubuntu)
+root_src=$(findmnt -n -o SOURCE /)
+[ "$src" != "$root_src" ] || { echo "home is still on the root disk" >&2; exit 1; }
+[ -L /home/acastro20.guest ] && [ "$(readlink /home/acastro20.guest)" = /home/ubuntu ] || {
+  echo "guest symlink /home/acastro20.guest missing" >&2
+  exit 1
+}
+sudo -n blkid -s UUID -o value "$src"
+REMOTE
+) || return 1
+  printf '%s' "$out" | tr -d '\r' | tail -n 1
+}
+
+den_ec2_replace() {
+  local dry=0 confirm=0 snapshot=1 terminate=0 provision=1 data_uuid="" data_volume=""
+  local instance_type="" root_size="" ami="" was_bridge=0 old_id new_id new_ip snapshot_id
+  local stamp linkfile sshcfg rargs tmps out line keys i rc=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run) dry=1 ;;
+      --yes) confirm=1 ;;
+      --no-snapshot) snapshot=0 ;;
+      --terminate-old) terminate=1 ;;
+      --skip-provision) provision=0 ;;
+      --data-uuid) shift; [ $# -gt 0 ] || den_die "--data-uuid needs a value"; data_uuid=$1 ;;
+      --data-volume) shift; [ $# -gt 0 ] || den_die "--data-volume needs a value"; data_volume=$1 ;;
+      --instance-type) shift; [ $# -gt 0 ] || den_die "--instance-type needs a value"; instance_type=$1 ;;
+      --root-size-gib) shift; [ $# -gt 0 ] || den_die "--root-size-gib needs a value"; root_size=$1 ;;
+      --ami) shift; [ $# -gt 0 ] || den_die "--ami needs a value"; ami=$1 ;;
+      *) den_die "usage: den vm replace ec2 [--dry-run] [--yes] [--no-snapshot] [--terminate-old] [--skip-provision] [--instance-type TYPE] [--root-size-gib N] [--ami AMI] [--data-volume VOL] [--data-uuid UUID]" ;;
+    esac
+    shift
+  done
+  case $root_size in ''|*[!0-9]*) [ -z "$root_size" ] || den_die "--root-size-gib must be a number" ;; esac
+  den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
+  den_ec2_verify || den_die "$DEN_EC2_ERR"
+  if [ -z "$data_uuid" ]; then
+    if [ "$KV_STATE" != running ]; then
+      den_die "instance is $KV_STATE; start it or pass --data-uuid"
+    fi
+    if ! den_ec2_alias_check; then
+      den_die "$DEN_EC2_ALIAS_ERR"
+    fi
+    data_uuid=$(den_ec2_replace_probe_uuid) || den_die "could not read the home data UUID over ssh den-ec2; pass --data-uuid"
+  fi
+  case $data_uuid in ''|*[!0-9a-fA-F-]*) den_die "--data-uuid must contain only hex digits and dashes" ;; esac
+  if [ "$dry" = 0 ] && [ "$confirm" != 1 ]; then
+    den_die "replacement requires --yes (use --dry-run first)"
+  fi
+
+  rargs=""
+  if [ "$dry" = 1 ]; then rargs="--dry-run"; else rargs="--yes"; fi
+  [ "$snapshot" = 0 ] && rargs="$rargs --no-snapshot"
+  [ "$terminate" = 1 ] && rargs="$rargs --terminate-old"
+  [ -n "$instance_type" ] && rargs="$rargs --instance-type $(den_ec2_shq "$instance_type")"
+  [ -n "$root_size" ] && rargs="$rargs --root-size-gib $(den_ec2_shq "$root_size")"
+  [ -n "$ami" ] && rargs="$rargs --ami $(den_ec2_shq "$ami")"
+  [ -n "$data_volume" ] && rargs="$rargs --data-volume $(den_ec2_shq "$data_volume")"
+  rargs="$rargs --data-uuid $(den_ec2_shq "$data_uuid")"
+  [ "$dry" = 0 ] && rargs="$rargs --update-link-env"
+
+  if [ "$dry" = 0 ]; then
+    old_id=$DEN_EC2_INSTANCE_ID
+    if bash "${DEN_ROOT}/vm/ec2-bridge.sh" status 2>/dev/null | grep -q '^bridge: enabled'; then
+      was_bridge=1
+      den_ec2_bridge_ctl disable >/dev/null 2>&1 || true
+    fi
+    den_ec2_link_cmd down >/dev/null 2>&1 || true
+    ui_step "replacing EC2 instance $old_id around data volume (snapshot=$snapshot)"
+  fi
+
+  tmps=$(mktemp "${TMPDIR:-/tmp}/den-ec2-replace.XXXXXX") || den_die "cannot create temporary output file"
+  if ! den_vm_to 3600 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST"     "bash -s -- $rargs" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
+    rm -f "$tmps"
+    den_die "EC2 replacement failed; old instance was not terminated (see log above)"
+  fi
+  out=$(cat "$tmps")
+  rm -f "$tmps"
+
+  if [ "$dry" = 1 ]; then
+    printf '%s\n' "$out" | while IFS= read -r line; do
+      case $line in
+        DRY_RUN=*) ui_ok "EC2 replacement plan checked (${line#DRY_RUN=})" ;;
+        OLD_INSTANCE_ID=*) ui_info "old instance: ${line#OLD_INSTANCE_ID=}" ;;
+        DATA_VOLUME_ID=*) ui_info "data volume: ${line#DATA_VOLUME_ID=}" ;;
+        NEW_INSTANCE_TYPE=*) ui_info "new instance type: ${line#NEW_INSTANCE_TYPE=}" ;;
+        NEW_ROOT_GIB=*) ui_info "new root size: ${line#NEW_ROOT_GIB=} GiB" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done
+    return 0
+  fi
+
+  new_id="" new_ip="" snapshot_id=""
+  while IFS= read -r line; do
+    case $line in
+      NEW_INSTANCE_ID=*) new_id=${line#NEW_INSTANCE_ID=} ;;
+      NEW_PRIVATE_IP=*) new_ip=${line#NEW_PRIVATE_IP=} ;;
+      SNAPSHOT_ID=*) snapshot_id=${line#SNAPSHOT_ID=} ;;
+    esac
+  done <<<"$out"
+  [ -n "$new_id" ] && [ -n "$new_ip" ] || den_die "replacement returned no new instance details"
+
+  stamp=$(date +%Y%m%d%H%M%S)
+  linkfile=${DEN_EC2_LINK_ENV:-$DEN_EC2_LINK_ENV_DEFAULT}
+  sshcfg="$HOME/.ssh/config"
+  ui_step "updating Mac link.env, SSH alias hostname and known_hosts"
+  den_ec2_file_backup "$linkfile" "$stamp" || den_die "cannot back up $linkfile"
+  den_ec2_link_env_set "$linkfile" DEN_EC2_INSTANCE_ID "$new_id" || den_die "cannot update $linkfile"
+  den_ec2_link_env_set "$linkfile" DEN_EC2_IP "$new_ip" || den_die "cannot update $linkfile"
+  den_ec2_file_backup "$sshcfg" "$stamp" || den_die "cannot back up $sshcfg"
+  den_ec2_ssh_config_set_host "$sshcfg" "$DEN_EC2_SSH_HOST" "$new_ip" || den_die "could not update HostName for $DEN_EC2_SSH_HOST in $sshcfg"
+  den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
+  if ! den_ec2_link_cmd up >/dev/null 2>&1; then
+    ui_warn "den link up failed after replacement; retry: den link up"
+  fi
+
+  keys=""
+  i=0
+  while [ "$i" -lt 20 ]; do
+    keys=$(den_vm_to 15 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST"       "ssh-keyscan -T 5 -p 43222 127.0.0.1 2>/dev/null" 2>/dev/null || true)
+    case $keys in *" ssh-"*) break ;; esac
+    sleep 2
+    i=$((i + 1))
+  done
+  if [ -z "$keys" ]; then
+    den_die "new instance SSH host key not reachable through Lima 127.0.0.1:43222; update known_hosts by hand"
+  fi
+  den_ec2_update_known_hosts "$keys" "$stamp" || den_die "could not update known_hosts for $DEN_EC2_SSH_HOST"
+  if ! den_ec2_wait_ssh 60; then
+    den_die "new instance $new_id is running but ssh $DEN_EC2_SSH_HOST did not answer; check ssh config and known_hosts"
+  fi
+  ui_ok "EC2 replaced: $old_id -> $new_id at $new_ip (old instance left stopped)"
+  [ -n "$snapshot_id" ] && ui_info "data volume snapshot: $snapshot_id"
+  if [ "$provision" = 1 ]; then
+    ui_step "provisioning the replacement instance"
+    if ! den_ec2_provision_guest; then
+      ui_warn "EC2 guest provisioning failed: $DEN_EC2_ERR (run: den vm up ec2 --provision)"
+    fi
+  fi
+  if [ "$was_bridge" = 1 ]; then
+    if den_ec2_bridge_ctl enable; then
+      ui_ok "EC2 Mac bridge re-enabled"
+    else
+      ui_warn "could not re-enable the EC2 Mac bridge"
+    fi
+  fi
+  ui_info "verify: den vm status ec2; ssh den-ec2; old instance $old_id stays stopped for rollback"
+  return 0
+}
+
 den_ec2_cmd() {
   local sub=${1:-}
   if [ $# -gt 0 ]; then
@@ -535,9 +767,10 @@ den_ec2_cmd() {
     up) den_ec2_up "$@" ;;
     down) den_ec2_down "$@" ;;
     restart) den_ec2_restart "$@" ;;
+    replace) den_ec2_replace "$@" ;;
     shell) den_ec2_shell "$@" ;;
     status) den_ec2_status "$@" ;;
-    *) den_die "usage: den vm up|down|restart|shell|status ec2" ;;
+    *) den_die "usage: den vm up|down|restart|replace|shell|status ec2" ;;
   esac
 }
 

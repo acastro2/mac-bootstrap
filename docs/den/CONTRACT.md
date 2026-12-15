@@ -385,10 +385,13 @@ SSH agent and opens no public ports.
   `DEN_EC2_INSTANCE_ID`, `DEN_AWS_ACCOUNT_ID` (optional `DEN_EC2_NAME`,
   default `den-ec2`). `lib/ec2.sh` reads the file as data, never sources it.
 - **Mac to AWS:** the Mac has no AWS CLI. AWS CLI calls run in the Lima guest
-  over `ssh lima-agent`. Before start/stop/status den checks the expected AWS
-  account, region, instance, `Name` tag and private IP. Only
-  `start-instances` and `stop-instances` exist; `up` is the only start path and
-  only when explicitly requested.
+  over `ssh lima-agent`. Before start/stop/status/replace den checks the
+  expected AWS account, region, instance, `Name` tag and private IP. `up`
+  starts the existing instance only when explicitly requested; `replace`
+  (explicit `den vm replace ec2 --yes`, after `--dry-run`) is the only path
+  that snapshots/stops/detaches the data volume, launches a replacement
+  instance in the same AZ and attaches the data volume. The old instance is
+  left stopped unless `--terminate-old` is explicitly given.
 - **Mac SSH alias:** `den-ec2` is preconfigured on the Mac with hostname
   equal to `DEN_EC2_IP` and
   `ProxyCommand ssh -W 127.0.0.1:43222 lima-agent`. `den vm shell ec2` runs
@@ -396,7 +399,11 @@ SSH agent and opens no public ports.
 - **Opt-in guest setup:** `den vm up ec2 --provision` streams the checkout and
   runs `vm/ec2-provision.sh`. It installs Docker Engine (best effort), the
   `code .` inbox, the user `browse-relay.service` (when the browse CLI is
-  present) and the idle timer, and verifies EC2 identity. It never writes
+  present) and the idle timer, and verifies EC2 identity. The home directory
+  lives on a separate encrypted ext4 EBS data volume mounted at `/home/ubuntu`
+  by UUID (`/home/acastro20.guest -> /home/ubuntu` compatibility symlink);
+  `vm/ec2-home-volume.sh` manages it and `vm/ec2-replace.sh` replaces the
+  disposable instance around it. It never writes
   privilege policy rules such as `/etc/sudoers.d`, never installs kernel
   packages, modules or zram, and never copies Mac keys, API keys, tokens, AWS
   credentials or any raw credential file onto EC2. `--bridge` writes

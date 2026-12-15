@@ -98,7 +98,7 @@ Usage:
   den clean [--dry-run] [--host-drift] [--yes]
                             remove only what den declares; snapshot first
   den registry list | check  managed install registry (lib/registry.sh)
-  den vm up|down|status|shell|restart [ec2]
+  den vm up|down|status|shell|restart|replace [ec2]
                             the Lima agent VM, or EC2 when ec2 is named (lib/vm.sh)
   den vm logs|rebuild|obsidian-sync|pair
                             more VM commands (lib/vm.sh)
@@ -221,7 +221,7 @@ EOF
       ;;
     vm)
       cat <<'EOF'
-den vm up|down|status|shell|restart [ec2]
+den vm up|down|status|shell|restart|replace [ec2]
 den vm logs|rebuild|obsidian-sync|pair
 
 Manages the Lima agent VM, the EC2 VM (ec2), and the vm-up login agent

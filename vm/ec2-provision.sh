@@ -57,6 +57,22 @@ if [ ! -x "$REPO_DIR/bin/den" ] || [ ! -f "$REPO_DIR/vm/ec2-idle.sh" ]; then
     die "could not clone the den repo into $REPO_DIR"
 fi
 
+# 0. Keep the compatibility symlink and report whether home is on the data
+#    volume. The persistent mount itself is managed by ec2-home-volume.sh or
+#    replacement cloud-init, not by this provisioning step.
+if [ ! -e /home/acastro20.guest ] && [ ! -L /home/acastro20.guest ]; then
+  sudo -n ln -s /home/ubuntu /home/acastro20.guest >/dev/null 2>&1 &&
+    say "created /home/acastro20.guest -> /home/ubuntu" ||
+    say "could not create /home/acastro20.guest -> /home/ubuntu"
+elif [ "$(readlink /home/acastro20.guest 2>/dev/null || true)" != /home/ubuntu ]; then
+  say "warning: /home/acastro20.guest is not a symlink to /home/ubuntu"
+fi
+home_src=$(findmnt -n -o SOURCE /home/ubuntu 2>/dev/null || true)
+root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+if [ -n "$home_src" ] && [ "$home_src" = "$root_src" ]; then
+  say "warning: /home/ubuntu is on the root disk; use vm/ec2-home-volume.sh to move it to the data volume"
+fi
+
 # 1. Docker Engine from Docker's apt repository (best effort). No kernel
 #    packages, no modules and no privilege policy files are written.
 install_docker() {
