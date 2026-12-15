@@ -526,8 +526,42 @@ ec2_release_local_relay() {
   fi
 }
 
+# Read DEN_EC2_ACCESS from the Mac link.env as data: vm-up runs under
+# launchd, so the env var is usually unset. An env var wins when set.
+ec2_access_mode() {
+  local file="${DEN_EC2_LINK_ENV:-$HOME/.config/den/link.env}"
+  local line key val mode=""
+  if [ -n "${DEN_EC2_ACCESS:-}" ]; then
+    printf '%s' "$DEN_EC2_ACCESS"
+    return 0
+  fi
+  if [ -r "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=${line%$'\r'}
+      line=${line#"${line%%[![:space:]]*}"}
+      case $line in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
+      key=${line%%=*}
+      [ "$key" = DEN_EC2_ACCESS ] || continue
+      val=${line#*=}
+      case $val in
+        \"*\") val=${val#\"}; val=${val%\"} ;;
+        \'*\') val=${val#\'}; val=${val%\'} ;;
+      esac
+      mode=$val
+    done <"$file"
+  fi
+  printf '%s' "${mode:-lima}"
+}
+
+# ControlPath=none so a stale multiplex master cannot fake success or hang.
+ec2_probe() {
+  to_run 15 ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no -o ControlPath=none \
+    "$EC2_SSH" true >/dev/null 2>&1
+}
+
 ec2_bridge_loop() {
   local tunnel_pid="" watch_pid="" ports_pid="" sleep_pid="" tunnel_next=0 ports_next=0 now was_enabled=0
+  local probe_fail=0 probe_next=0 heal_next=0 rc=0
   local ports_host="${DEN_EC2_REX_HOST:-$EC2_SSH}"
   trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; if [ -n "${ports_pid:-}" ]; then kill "$ports_pid" 2>/dev/null || true; wait "$ports_pid" 2>/dev/null || true; fi; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
@@ -545,6 +579,32 @@ ec2_bridge_loop() {
           tunnel_pid=$!
           log "ec2: browse local forward requested (Mac 127.0.0.1:$PORT -> EC2 127.0.0.1:$PORT via $EC2_SSH)"
           tunnel_next=$((now + 60))
+        fi
+      fi
+      if [ "$(ec2_access_mode)" = mac-ssm ] && [ "$now" -ge "$probe_next" ]; then
+        probe_next=$((now + 60))
+        if ec2_probe; then
+          probe_fail=0
+        else
+          probe_fail=$((probe_fail + 1))
+          if [ "$probe_fail" -ge 2 ] && [ "$now" -ge "$heal_next" ]; then
+            rc=0
+            to_run 120 "$DEN_ROOT/bin/den" desktop up >>"$STATE/ec2-bridge.log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              log "ec2: tunnel heal: ok"
+              probe_fail=0
+              heal_next=0
+              if [ -n "$tunnel_pid" ]; then
+                kill "$tunnel_pid" 2>/dev/null || true
+                wait "$tunnel_pid" 2>/dev/null || true
+                tunnel_pid=""
+              fi
+              tunnel_next=0
+            else
+              log "ec2: tunnel heal: failed (exit $rc)"
+              heal_next=$(( $(date +%s) + 300 ))
+            fi
+          fi
         fi
       fi
       if [ -z "$watch_pid" ] || ! kill -0 "$watch_pid" 2>/dev/null; then
@@ -593,6 +653,8 @@ ec2_bridge_loop() {
       fi
       tunnel_next=0
       ports_next=0
+      probe_fail=0
+      heal_next=0
       state_set ec2-ports.warned ""
     fi
     sleep 10 &

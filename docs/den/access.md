@@ -118,8 +118,12 @@ Host den-ec2
   User ubuntu
   IdentityFile ~/.ssh/<mac-ec2-key>
   ForwardAgent no
+  ServerAliveInterval 15
+  ServerAliveCountMax 3
   ProxyCommand nc 127.0.0.1 43226
 ```
+
+`ServerAliveInterval 15` and `ServerAliveCountMax 3` make a dead tunnel fail SSH in about 45 s instead of hanging.
 
 Den validates the alias with `ssh -G den-ec2`:
 
@@ -151,6 +155,13 @@ so the future `broker` mode keeps the same clients and alias.
 | `den desktop down` | Stops only the tunnel process group den started. Sends TERM, waits a bounded time, then KILL only after re-checking ownership. Removes its state files. Never stops the EC2 instance and never kills an unrelated process. |
 | `den desktop status` | Read-only. Prints config, process ownership, AWS checks, tunnel state on 127.0.0.1:43226, alias state, SSH reachability and log path. Creates no files and starts or kills nothing. |
 | `den desktop help` | Usage text. |
+
+When the EC2 bridge is enabled (`~/.local/state/rex-vm/ec2-bridge.enabled`), the
+vm-up login agent probes `ssh den-ec2` every 60 s. After 2 consecutive probe
+failures it runs `den desktop up` once, bounded to 120 s, and logs the result.
+A failed heal waits 300 s before the next heal attempt; probes continue. Heal
+success restarts the bridge `ssh -L` forward at once. `den desktop` itself
+still installs nothing to autostart.
 
 Process ownership rules:
 
@@ -272,8 +283,9 @@ Limits in this change:
 - `mac-ssm` needs an AWS CLI profile and Session Manager plugin on the Mac.
   The future broker mode exists to remove that user AWS requirement.
 - The SSM session can close on idle timeout or network loss. Run
-  `den desktop up` to reconnect; no background daemon or login autostart is
-  installed.
+  `den desktop up` to reconnect. When the EC2 bridge is enabled, the vm-up
+  login agent also probes and heals it. `den desktop` itself installs no
+  background daemon or login autostart.
 - `den desktop down` leaves the EC2 instance running. Use `den vm down ec2` to
   stop the instance explicitly.
 - `den vm up ec2 --bridge` works in `mac-ssm` mode: `vm/ec2-bridge.sh` checks
