@@ -32,6 +32,7 @@ ROOT_SIZE=""
 AMI=""
 DATA_VOLUME=""
 DATA_UUID=""
+EXPECTED_ID=""
 DATA_DEVICE="${DEN_EC2_DATA_DEVICE:-/dev/sdf}"
 TMP=""
 NEW_ID=""
@@ -63,6 +64,8 @@ Options:
                          more than one non-root EBS volume).
   --data-uuid UUID       Filesystem UUID mounted by cloud-init. Default: find
                          the data volume by ext4 label den-data.
+  --expected-instance-id ID
+                         Refuse unless DEN_EC2_INSTANCE_ID in link.env equals ID.
   --update-link-env      Update ~/.config/den/link.env in this environment
                          with the new instance ID and private IP.
   --help                 Show this help.
@@ -85,6 +88,7 @@ while [ $# -gt 0 ]; do
     --ami) shift; [ $# -gt 0 ] || die "--ami needs a value"; AMI=$1 ;;
     --data-volume) shift; [ $# -gt 0 ] || die "--data-volume needs a value"; DATA_VOLUME=$1 ;;
     --data-uuid) shift; [ $# -gt 0 ] || die "--data-uuid needs a value"; DATA_UUID=$1 ;;
+    --expected-instance-id) shift; [ $# -gt 0 ] && [ -n "$1" ] || die "--expected-instance-id needs a value"; EXPECTED_ID=$1 ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
@@ -92,13 +96,19 @@ while [ $# -gt 0 ]; do
 done
 
 case $ROOT_SIZE in ''|*[!0-9]*) [ -z "$ROOT_SIZE" ] || die "--root-size-gib must be a number" ;; esac
-case $DATA_UUID in ''|*[!0-9a-fA-F-]*) die "--data-uuid must contain only hex digits and dashes" ;; esac
-[ -r "$LINK_ENV" ] || die "cannot read $LINK_ENV"
+case $DATA_UUID in ''|*[!0-9a-fA-F-]*) [ -z "$DATA_UUID" ] || die "--data-uuid must contain only hex digits and dashes" ;; esac
+[ ! -L "$LINK_ENV" ] || die "$LINK_ENV must be a regular file, not a symlink"
+[ -f "$LINK_ENV" ] && [ -r "$LINK_ENV" ] || die "cannot read $LINK_ENV"
+case $(uname -s) in
+  Darwin) link_mode=$(stat -f '%Lp' "$LINK_ENV" 2>/dev/null || true) ;;
+  *) link_mode=$(stat -c '%a' "$LINK_ENV" 2>/dev/null || true) ;;
+esac
+[ "$link_mode" = 600 ] || die "$LINK_ENV must have mode 0600 (got ${link_mode:-unknown})"
 command -v aws >/dev/null 2>&1 || die "aws CLI is not installed in this environment"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v base64 >/dev/null 2>&1 || die "base64 is required"
 
-CFG_PROFILE="" CFG_REGION="" CFG_ACCOUNT="" CFG_OLD_ID="" CFG_OLD_IP=""
+CFG_PROFILE="" CFG_REGION="" CFG_ACCOUNT="" CFG_OLD_ID="" CFG_OLD_IP="" CFG_NAME=""
 while IFS= read -r line || [ -n "$line" ]; do
   line=${line%$'\r'}
   line=${line#"${line%%[![:space:]]*}"}
@@ -112,6 +122,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     DEN_AWS_ACCOUNT_ID) CFG_ACCOUNT=$val ;;
     DEN_EC2_INSTANCE_ID) CFG_OLD_ID=$val ;;
     DEN_EC2_IP) CFG_OLD_IP=$val ;;
+    DEN_EC2_NAME) CFG_NAME=$val ;;
     *) ;;
   esac
 done <"$LINK_ENV"
@@ -120,6 +131,10 @@ done <"$LINK_ENV"
 [ -n "$CFG_ACCOUNT" ] || die "missing DEN_AWS_ACCOUNT_ID in $LINK_ENV"
 [ -n "$CFG_OLD_ID" ] || die "missing DEN_EC2_INSTANCE_ID in $LINK_ENV"
 [ -n "$CFG_OLD_IP" ] || die "missing DEN_EC2_IP in $LINK_ENV"
+[ -n "$CFG_NAME" ] || CFG_NAME="den-ec2"
+if [ -n "$EXPECTED_ID" ] && [ "$CFG_OLD_ID" != "$EXPECTED_ID" ]; then
+  die "instance ID mismatch: link.env has $CFG_OLD_ID, expected $EXPECTED_ID"
+fi
 
 export AWS_PAGER=""
 awsx() { aws --profile "$CFG_PROFILE" --region "$CFG_REGION" "$@"; }
@@ -156,6 +171,13 @@ STATE=$(jq -r '.Reservations[0].Instances[0].State.Name // empty' "$OLD_JSON")
 [ "$STATE" != terminated ] || die "instance $CFG_OLD_ID is already terminated"
 OLD_IP=$(jq -r '.Reservations[0].Instances[0].PrivateIpAddress // empty' "$OLD_JSON")
 OLD_AZ=$(jq -r '.Reservations[0].Instances[0].Placement.AvailabilityZone // empty' "$OLD_JSON")
+OLD_NAME=$(jq -r '(.Reservations[0].Instances[0].Tags // [] | map(select(.Key == "Name")) | .[0].Value) // empty' "$OLD_JSON")
+[ "$OLD_IP" = "$CFG_OLD_IP" ] || die "private IP mismatch: live instance has ${OLD_IP:-empty}, link.env has $CFG_OLD_IP"
+[ "$OLD_NAME" = "$CFG_NAME" ] || die "instance Name tag mismatch: live instance has ${OLD_NAME:-none}, expected $CFG_NAME"
+case $OLD_AZ in
+  "$CFG_REGION"[a-z]) ;;
+  *) die "region mismatch: instance AZ ${OLD_AZ:-empty} is not in $CFG_REGION" ;;
+esac
 OLD_TYPE=$(jq -r '.Reservations[0].Instances[0].InstanceType // empty' "$OLD_JSON")
 OLD_AMI=$(jq -r '.Reservations[0].Instances[0].ImageId // empty' "$OLD_JSON")
 OLD_KEY=$(jq -r '.Reservations[0].Instances[0].KeyName // empty' "$OLD_JSON")
