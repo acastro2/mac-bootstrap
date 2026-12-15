@@ -424,7 +424,11 @@ forwarding. The EC2 guest keeps its own git and gh login, like Lima.
 ## Mac bridge (VS Code, browser, Rex)
 
 `den vm up ec2 --bridge` writes the opt-in marker
-`~/.local/state/rex-vm/ec2-bridge.enabled`. `vm/vm-up.sh` runs the bridge loops
+`~/.local/state/rex-vm/ec2-bridge.enabled`. It works in both access modes:
+before it writes the marker, `vm/ec2-bridge.sh` checks the `den-ec2` alias by
+the same rule as `den vm up ec2` (Lima `127.0.0.1:43222` by default, the Mac
+tunnel `127.0.0.1:43226` for `DEN_EC2_ACCESS=mac-ssm`, see
+[access.md](access.md)). `vm/vm-up.sh` runs the bridge loops
 only while that marker exists. With no marker the loop only checks for the
 file every 10 seconds: no ssh call, no log line and no state file is written.
 

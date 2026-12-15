@@ -654,7 +654,8 @@ REMOTE
 }
 
 den_ec2_bridge_ctl() { # den_ec2_bridge_ctl enable|disable|status
-  bash "${DEN_ROOT}/vm/ec2-bridge.sh" "$1"
+  # The bridge checks the alias by the rule of den_ec2_alias_check for this mode.
+  DEN_EC2_ACCESS="$(den_ec2_access_mode)" bash "${DEN_ROOT}/vm/ec2-bridge.sh" "$1"
 }
 
 # Run the sibling `den link` command as a subprocess. On the Mac it delegates

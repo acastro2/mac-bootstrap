@@ -276,10 +276,12 @@ Limits in this change:
   installed.
 - `den desktop down` leaves the EC2 instance running. Use `den vm down ec2` to
   stop the instance explicitly.
-- `vm/ec2-bridge.sh` still validates the Lima-mode alias (`43222` through
-  `lima-agent`). Mac desktop clients use the `den-ec2` alias directly for SSH,
-  Rex, VS Code and the browser local forward. No Lima or `den link` process
-  is involved in those alias connections.
+- `den vm up ec2 --bridge` works in `mac-ssm` mode: `vm/ec2-bridge.sh` checks
+  the alias by the rule of `den_ec2_alias_check` for the mode `den` passes it,
+  so it accepts `nc 127.0.0.1 43226` and refuses a Lima ProxyCommand. Mac
+  desktop clients use the `den-ec2` alias directly for SSH, Rex, VS Code, the
+  browser local forward and the port mirror. No Lima or `den link` process is
+  involved in those alias connections.
 - No cloud, IAM or host setup runs from this code. It only reads Mac link
   config, calls AWS with your profile, and manages the user SSM tunnel process.
 
