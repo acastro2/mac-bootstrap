@@ -85,6 +85,7 @@ expect_reject "destination port 10000" "$T/bad_dst_high"
 printf -- '-web lima 3000 4000\n' >"$T/inj_flag"
 expect_reject "leading dash service name" "$T/inj_flag"
 
+# shellcheck disable=SC2016 # the literal, unexpanded $(id) is the injection under test
 printf 'web$(id) lima 3000 4000\n' >"$T/inj_subst"
 expect_reject "shell substitution in service name" "$T/inj_subst"
 

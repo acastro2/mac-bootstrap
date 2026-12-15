@@ -61,9 +61,11 @@ fi
 #    volume. The persistent mount itself is managed by ec2-home-volume.sh or
 #    replacement cloud-init, not by this provisioning step.
 if [ ! -e /home/acastro20.guest ] && [ ! -L /home/acastro20.guest ]; then
-  sudo -n ln -s /home/ubuntu /home/acastro20.guest >/dev/null 2>&1 &&
-    say "created /home/acastro20.guest -> /home/ubuntu" ||
+  if sudo -n ln -s /home/ubuntu /home/acastro20.guest >/dev/null 2>&1; then
+    say "created /home/acastro20.guest -> /home/ubuntu"
+  else
     say "could not create /home/acastro20.guest -> /home/ubuntu"
+  fi
 elif [ "$(readlink /home/acastro20.guest 2>/dev/null || true)" != /home/ubuntu ]; then
   say "warning: /home/acastro20.guest is not a symlink to /home/ubuntu"
 fi

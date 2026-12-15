@@ -192,7 +192,7 @@ cmd_status() {
 }
 
 cmd_init() {
-  local dev="" confirm=0 force=0 fstype label disk rootdisk
+  local dev="" confirm=0 force=0 fstype disk rootdisk
   while [ $# -gt 0 ]; do
     case $1 in
       --yes) confirm=1 ;;
