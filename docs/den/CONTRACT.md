@@ -379,6 +379,12 @@ provisions one private Ubuntu 24.04 ARM64 instance (example type
 behavior `stop`). den never creates or terminates instances, never forwards an
 SSH agent and opens no public ports.
 
+- **Mac access mode:** `DEN_EC2_ACCESS=mac-ssm` in the Mac's 0600
+  `~/.config/den/link.env` runs AWS CLI calls on the Mac and lets `den desktop
+  up|down|status` own a user SSM tunnel on Mac `127.0.0.1:43226` to EC2 private
+  IP port 22. No Lima VM or `den link` is required; the `den-ec2` alias pins
+  `ProxyCommand` to `127.0.0.1:43226`. `DEN_EC2_ACCESS=broker` is reserved and
+  fails closed. Default unset/lima keeps the Lima SSM tunnel below.
 - **Link contract:** a separate `den link up|down|status` owns the SSM
   listener `127.0.0.1:43222` in Lima and writes `~/.config/den/link.env` with
   `DEN_AWS_PROFILE`, `DEN_AWS_REGION`, `DEN_EC2_IP`, `DEN_SSM_JUMP`,

@@ -1,20 +1,26 @@
 # shellcheck shell=bash
 # lib/ec2.sh — opt-in EC2 workstation provider alongside the Lima VM.
-# Contract: docs/den/ec2.md and docs/den/CONTRACT.md. Bash 3.2.
+# Contract: docs/den/ec2.md, docs/den/access.md and docs/den/CONTRACT.md. Bash 3.2.
 #
-# The Mac has no AWS CLI. Every AWS call runs in the Lima guest over
-# `ssh lima-agent`, with the link config read as data (never sourced). The
-# Mac reaches EC2 only through the preconfigured `den-ec2` SSH alias, which
-# goes through the SSM tunnel Lima holds on 127.0.0.1:43222. den never forwards
-# an SSH agent and never copies Mac secrets (root CA private key, bulk API
-# keys, AWS credentials) onto EC2. `up` starts an existing instance; the
-# explicit `replace` command is the only path that launches a replacement and
-# keeps the old instance stopped unless --terminate-old is given.
+# Default (DEN_EC2_ACCESS unset or lima): every AWS call runs in the Lima guest
+# over `ssh lima-agent`; the Mac reaches EC2 through the pinned `den-ec2` SSH
+# alias and the Lima SSM tunnel on 127.0.0.1:43222 held by `den link`.
+# Opt-in DEN_EC2_ACCESS=mac-ssm in the Mac's 0600 link.env: AWS calls run on the
+# Mac through its own AWS CLI, and a user-only SSM connection forwards loopback
+# 127.0.0.1:43226 to EC2 private IP port 22. The `den-ec2` alias is pinned to
+# that loopback port; no Lima or `den link` is needed for Mac access.
+# `den desktop up|down|status` (lib/desktop.sh) owns the Mac SSM tunnel.
+# den never forwards an SSH agent and never copies Mac secrets (root CA private
+# key, bulk API keys, AWS credentials) onto EC2. `den vm up ec2` starts an
+# existing instance; `den vm replace ec2` is the only path that launches a
+# replacement and keeps the old instance stopped unless --terminate-old is
+# given.
 
 DEN_EC2_LINK_ENV_DEFAULT="$HOME/.config/den/link.env"
 DEN_EC2_SSH_HOST_DEFAULT="den-ec2"
 DEN_EC2_LIMA_HOST_DEFAULT="lima-agent"
 DEN_EC2_NAME_DEFAULT="den-ec2"
+DEN_EC2_MAC_PORT_DEFAULT="43226"
 DEN_EC2_CONFIG_ERR=""
 DEN_EC2_ERR=""
 
@@ -33,6 +39,7 @@ den_ec2_env_reset() {
   DEN_EC2_INSTANCE_ID=""
   DEN_AWS_ACCOUNT_ID=""
   DEN_EC2_NAME=""
+  DEN_EC2_ACCESS=""
 }
 
 den_ec2_env_load() { # den_ec2_env_load [FILE]
@@ -60,6 +67,7 @@ den_ec2_env_load() { # den_ec2_env_load [FILE]
       DEN_EC2_INSTANCE_ID) DEN_EC2_INSTANCE_ID=$val ;;
       DEN_AWS_ACCOUNT_ID) DEN_AWS_ACCOUNT_ID=$val ;;
       DEN_EC2_NAME) DEN_EC2_NAME=$val ;;
+      DEN_EC2_ACCESS) DEN_EC2_ACCESS=$val ;;
       *) ;; # unknown keys are data; ignore
     esac
   done <"$file"
@@ -125,13 +133,79 @@ den_ec2_valid_token() { # no spaces or shell metacharacters (used for ssm jump)
   [ "${#1}" -le 256 ]
 }
 
+den_ec2_access_mode() {
+  case ${DEN_EC2_ACCESS:-} in
+    mac-ssm) printf 'mac-ssm' ;;
+    *) printf 'lima' ;;
+  esac
+}
+
+den_ec2_file_meta() {
+  local file=$1 out=""
+  case $(uname -s) in
+    Darwin) out=$(stat -f '%u %Lp' "$file" 2>/dev/null) || return 1 ;;
+    *) out=$(stat -c '%u %a' "$file" 2>/dev/null) || return 1 ;;
+  esac
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
+}
+
+den_ec2_require_user_file() { # FILE: sets DEN_EC2_CONFIG_ERR
+  local file=$1 meta owner mode oct
+  if [ -L "$file" ]; then
+    DEN_EC2_CONFIG_ERR="link config must be a regular file, not a symlink: $file"
+    return 1
+  fi
+  if [ ! -f "$file" ]; then
+    DEN_EC2_CONFIG_ERR="cannot read $file (run: den link up, or create it with the link settings)"
+    return 1
+  fi
+  if [ ! -r "$file" ]; then
+    DEN_EC2_CONFIG_ERR="cannot read $file (not readable)"
+    return 1
+  fi
+  meta=$(den_ec2_file_meta "$file") || {
+    DEN_EC2_CONFIG_ERR="cannot stat link config: $file"
+    return 1
+  }
+  owner=${meta%% *}
+  mode=${meta#* }
+  if [ "$owner" != "$(id -u)" ]; then
+    DEN_EC2_CONFIG_ERR="link config must be owned by you: $file"
+    return 1
+  fi
+  case $mode in
+    ''|*[!0-7]*) DEN_EC2_CONFIG_ERR="cannot read mode of link config: $file"; return 1 ;;
+  esac
+  oct=$((8#$mode))
+  if [ $((oct & 077)) -ne 0 ]; then
+    DEN_EC2_CONFIG_ERR="link config must be user-only (chmod 600): $file"
+    return 1
+  fi
+  return 0
+}
+
 den_ec2_config_load() {
   local file=${DEN_EC2_LINK_ENV:-$DEN_EC2_LINK_ENV_DEFAULT}
   DEN_EC2_CONFIG_ERR=""
+  if ! den_ec2_require_user_file "$file"; then
+    return 1
+  fi
   if ! den_ec2_env_load "$file"; then
     DEN_EC2_CONFIG_ERR="cannot read $file (run: den link up, or create it with the link settings)"
     return 1
   fi
+  case ${DEN_EC2_ACCESS:-} in
+    ''|lima|mac-ssm) ;;
+    broker)
+      DEN_EC2_CONFIG_ERR="DEN_EC2_ACCESS=broker is not implemented (no fake broker); use mac-ssm or remove the key"
+      return 1
+      ;;
+    *)
+      DEN_EC2_CONFIG_ERR="DEN_EC2_ACCESS is invalid in $file (use mac-ssm, or remove it for the default Lima route)"
+      return 1
+      ;;
+  esac
   if ! den_ec2_valid_profile "$DEN_AWS_PROFILE"; then
     DEN_EC2_CONFIG_ERR="DEN_AWS_PROFILE is missing or invalid in $file"
     return 1
@@ -163,12 +237,16 @@ den_ec2_config_load() {
     DEN_EC2_CONFIG_ERR="DEN_SSM_JUMP is invalid in $file"
     return 1
   fi
+  if [ "$(den_ec2_access_mode)" = mac-ssm ] && [ -z "${DEN_SSM_JUMP:-}" ]; then
+    DEN_EC2_CONFIG_ERR="DEN_SSM_JUMP is missing in $file (required for DEN_EC2_ACCESS=mac-ssm)"
+    return 1
+  fi
   DEN_EC2_LIMA_HOST=${DEN_EC2_LIMA_HOST:-$DEN_EC2_LIMA_HOST_DEFAULT}
   DEN_EC2_SSH_HOST=${DEN_EC2_SSH_HOST:-$DEN_EC2_SSH_HOST_DEFAULT}
   return 0
 }
 
-# ── Lima bridge to the AWS CLI ───────────────────────────────────────
+# ── AWS CLI transport: Lima default, or the Mac for DEN_EC2_ACCESS=mac-ssm ──
 den_ec2_lima_run() { # den_ec2_lima_run SCRIPT ARG...
   local script=$1 a cmd="bash -s --"
   shift
@@ -176,6 +254,36 @@ den_ec2_lima_run() { # den_ec2_lima_run SCRIPT ARG...
     cmd="$cmd $(den_ec2_shq "$a")"
   done
   den_vm_to 30 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST" "$cmd" <<<"$script"
+}
+
+den_ec2_mac_path() {
+  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$PATH:$HOME/.local/bin" ;; esac
+  case ":$PATH:" in *":/opt/homebrew/bin:"*) ;; *) PATH="$PATH:/opt/homebrew/bin" ;; esac
+  export PATH
+}
+
+den_ec2_mac_run() { # den_ec2_mac_run SCRIPT ARG...
+  local script=$1 a cmd="bash -s --"
+  shift
+  for a in "$@"; do
+    cmd="$cmd $(den_ec2_shq "$a")"
+  done
+  den_ec2_mac_path
+  den_vm_to 30 bash -c "$cmd" <<<"$script"
+}
+
+den_ec2_aws_run() {
+  case $(den_ec2_access_mode) in
+    mac-ssm) den_ec2_mac_run "$@" ;;
+    *) den_ec2_lima_run "$@" ;;
+  esac
+}
+
+den_ec2_aws_run_err() {
+  case $(den_ec2_access_mode) in
+    mac-ssm) printf 'cannot run AWS CLI on the Mac (need aws in PATH, /opt/homebrew/bin or ~/.local/bin)' ;;
+    *) printf 'cannot run AWS CLI in Lima via ssh %s' "$DEN_EC2_LIMA_HOST" ;;
+  esac
 }
 
 # Sets KV_ACCOUNT KV_STATE KV_AZ KV_NAME KV_IP KV_TYPE KV_ERROR.
@@ -216,12 +324,17 @@ p=$1
 r=$2
 iid=$3
 export AWS_PAGER=""
+export PATH="$PATH:$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin"
 err() {
   printf 'error=%s\n' "$(printf '%s' "$1" | tr '\n\t' '  ' | cut -c1-300)"
   exit 0
 }
 if ! command -v aws >/dev/null 2>&1; then
-  err "aws CLI is not installed in the Lima guest"
+  if [ "$(uname -s)" = Darwin ]; then
+    err "aws CLI is not installed on the Mac (checked PATH, /opt/homebrew/bin, $HOME/.local/bin)"
+  else
+    err "aws CLI is not installed in the Lima guest"
+  fi
 fi
 acct=$(aws --profile "$p" --region "$r" sts get-caller-identity --query Account --output text 2>&1) ||
   err "$acct"
@@ -254,8 +367,8 @@ printf 'type=%s\n' "$(printf '%s' "$typ" | tr -d '[:space:]')"
 REMOTE
 )
   den_ec2_kv_reset
-  if ! out=$(den_ec2_lima_run "$script" "$DEN_AWS_PROFILE" "$DEN_AWS_REGION" "$DEN_EC2_INSTANCE_ID"); then
-    DEN_EC2_ERR="cannot run AWS CLI in Lima via ssh $DEN_EC2_LIMA_HOST"
+  if ! out=$(den_ec2_aws_run "$script" "$DEN_AWS_PROFILE" "$DEN_AWS_REGION" "$DEN_EC2_INSTANCE_ID"); then
+    DEN_EC2_ERR=$(den_ec2_aws_run_err)
     return 1
   fi
   den_ec2_kv_parse "$out"
@@ -305,6 +418,7 @@ p=$2
 r=$3
 iid=$4
 export AWS_PAGER=""
+export PATH="$PATH:$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin"
 if [ "$action" = start ]; then
   op=start-instances
   q='StartingInstances[0].CurrentState.Name'
@@ -323,8 +437,8 @@ fi
 printf 'state=%s\n' "$(printf '%s' "$out" | tr -d '[:space:]')"
 REMOTE
 )
-  if ! out=$(den_ec2_lima_run "$script" "$action" "$DEN_AWS_PROFILE" "$DEN_AWS_REGION" "$DEN_EC2_INSTANCE_ID"); then
-    DEN_EC2_ERR="cannot run AWS CLI in Lima via ssh $DEN_EC2_LIMA_HOST"
+  if ! out=$(den_ec2_aws_run "$script" "$action" "$DEN_AWS_PROFILE" "$DEN_AWS_REGION" "$DEN_EC2_INSTANCE_ID"); then
+    DEN_EC2_ERR=$(den_ec2_aws_run_err)
     return 1
   fi
   while IFS= read -r line; do
@@ -354,7 +468,21 @@ den_ec2_wait_state() { # den_ec2_wait_state TARGET [SECS]
   return 1
 }
 
-# ── Mac side SSH alias and Lima SSM tunnel ───────────────────────────
+# ── Mac side SSH alias and SSM tunnels ────────────────────────────────
+den_ec2_tunnel_port_open() { # HOST PORT
+  local host=$1 port=$2
+  if command -v nc >/dev/null 2>&1; then
+    if den_vm_to 3 nc -z -w 1 "$host" "$port" >/dev/null 2>&1; then
+      return 0
+    fi
+    return 1
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP@"$host":"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
 den_ec2_alias_check() { # sets DEN_EC2_ALIAS_ERR
   local out host proxy
   DEN_EC2_ALIAS_ERR=""
@@ -366,6 +494,19 @@ den_ec2_alias_check() { # sets DEN_EC2_ALIAS_ERR
   proxy=$(printf '%s\n' "$out" | awk '$1 == "proxycommand" { $1=""; sub(/^ /, ""); print; exit }')
   if [ "$host" != "$DEN_EC2_IP" ]; then
     DEN_EC2_ALIAS_ERR="alias $DEN_EC2_SSH_HOST hostname is ${host:-empty}, expected $DEN_EC2_IP"
+    return 1
+  fi
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    case $proxy in
+      *lima-agent*|*limactl*)
+        DEN_EC2_ALIAS_ERR="alias $DEN_EC2_SSH_HOST must not use Lima; use ProxyCommand nc 127.0.0.1:$DEN_EC2_MAC_PORT_DEFAULT"
+        return 1
+        ;;
+    esac
+    if printf '%s\n' "$proxy" | grep -Eq "(^|[[:space:]])127\\.0\\.0\\.1[: ]$DEN_EC2_MAC_PORT_DEFAULT([[:space:]]|$)"; then
+      return 0
+    fi
+    DEN_EC2_ALIAS_ERR="alias $DEN_EC2_SSH_HOST needs ProxyCommand to 127.0.0.1:$DEN_EC2_MAC_PORT_DEFAULT (Mac SSM tunnel)"
     return 1
   fi
   case $proxy in
@@ -388,6 +529,14 @@ den_ec2_ssh_run() { # den_ec2_ssh_run SECS ARGS...
 
 den_ec2_tunnel_status() {
   local script out
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    if den_ec2_tunnel_port_open 127.0.0.1 "$DEN_EC2_MAC_PORT_DEFAULT"; then
+      printf 'up'
+    else
+      printf 'down'
+    fi
+    return 0
+  fi
   script=$(cat <<'REMOTE'
 if command -v ss >/dev/null 2>&1; then
   if ss -ltnH '( sport = :43222 )' 2>/dev/null | grep -q .; then
@@ -587,7 +736,8 @@ den_ec2_update_known_hosts() { # den_ec2_update_known_hosts KEYS STAMP
   [ -n "$alias" ] || alias=$DEN_EC2_SSH_HOST
   khfile=$(ssh -G "$DEN_EC2_SSH_HOST" 2>/dev/null | awk '$1 == "userknownhostsfile" {print $2; exit}')
   [ -n "$khfile" ] || khfile="$HOME/.ssh/known_hosts"
-  case $khfile in "~/"*) khfile="$HOME/${khfile#\~/}" ;; esac
+  # shellcheck disable=SC2088  # ssh -G normally expands ~ already; cover older builds.
+  case $khfile in '~/'*) khfile="$HOME/${khfile#\~/}" ;; esac
   new=$(printf '%s\n' "$keys" | awk -v alias="$alias" '
     $2 ~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)$/ && $3 != "" {
       print alias, $2, $3
@@ -623,7 +773,7 @@ REMOTE
 den_ec2_replace() {
   local dry=0 confirm=0 snapshot=1 terminate=0 provision=1 data_uuid="" data_volume=""
   local instance_type="" root_size="" ami="" was_bridge=0 old_id new_id new_ip snapshot_id
-  local stamp linkfile sshcfg rargs tmps out line keys i rc=0
+  local stamp linkfile sshcfg rargs tmps out line keys i
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) dry=1 ;;
@@ -674,14 +824,29 @@ den_ec2_replace() {
       was_bridge=1
       den_ec2_bridge_ctl disable >/dev/null 2>&1 || true
     fi
-    den_ec2_link_cmd down >/dev/null 2>&1 || true
+    if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+      if declare -F den_desktop_stop_owned >/dev/null 2>&1; then
+        den_desktop_stop_owned >/dev/null 2>&1 || true
+      fi
+    else
+      den_ec2_link_cmd down >/dev/null 2>&1 || true
+    fi
     ui_step "replacing EC2 instance $old_id around data volume (snapshot=$snapshot)"
   fi
 
   tmps=$(mktemp "${TMPDIR:-/tmp}/den-ec2-replace.XXXXXX") || den_die "cannot create temporary output file"
-  if ! den_vm_to 3600 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST"     "bash -s -- $rargs" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
-    rm -f "$tmps"
-    den_die "EC2 replacement failed; old instance was not terminated (see log above)"
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    den_ec2_mac_path
+    if ! den_vm_to 3600 bash -c "bash -s -- $rargs" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
+      rm -f "$tmps"
+      den_die "EC2 replacement failed; old instance was not terminated (see log above)"
+    fi
+  else
+    if ! den_vm_to 3600 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST" \
+      "bash -s -- $rargs" <"$DEN_ROOT/vm/ec2-replace.sh" >"$tmps"; then
+      rm -f "$tmps"
+      den_die "EC2 replacement failed; old instance was not terminated (see log above)"
+    fi
   fi
   out=$(cat "$tmps")
   rm -f "$tmps"
@@ -720,18 +885,32 @@ den_ec2_replace() {
   den_ec2_file_backup "$sshcfg" "$stamp" || den_die "cannot back up $sshcfg"
   den_ec2_ssh_config_set_host "$sshcfg" "$DEN_EC2_SSH_HOST" "$new_ip" || den_die "could not update HostName for $DEN_EC2_SSH_HOST in $sshcfg"
   den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
-  if ! den_ec2_link_cmd up >/dev/null 2>&1; then
-    ui_warn "den link up failed after replacement; retry: den link up"
-  fi
-
   keys=""
   i=0
-  while [ "$i" -lt 20 ]; do
-    keys=$(den_vm_to 15 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST"       "ssh-keyscan -T 5 -p 43222 127.0.0.1 2>/dev/null" 2>/dev/null || true)
-    case $keys in *" ssh-"*) break ;; esac
-    sleep 2
-    i=$((i + 1))
-  done
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    if declare -F den_desktop_tunnel_ensure >/dev/null 2>&1; then
+      if ! den_desktop_tunnel_ensure >/dev/null 2>&1; then
+        ui_warn "Mac SSM tunnel failed after replacement; retry: den desktop up"
+      fi
+    fi
+    while [ "$i" -lt 20 ]; do
+      keys=$(den_vm_to 15 ssh-keyscan -T 5 -p "$DEN_EC2_MAC_PORT_DEFAULT" 127.0.0.1 2>/dev/null || true)
+      case $keys in *" ssh-"*) break ;; esac
+      sleep 2
+      i=$((i + 1))
+    done
+  else
+    if ! den_ec2_link_cmd up >/dev/null 2>&1; then
+      ui_warn "den link up failed after replacement; retry: den link up"
+    fi
+    while [ "$i" -lt 20 ]; do
+      keys=$(den_vm_to 15 ssh -o BatchMode=yes -o ConnectTimeout=10 "$DEN_EC2_LIMA_HOST" \
+        "ssh-keyscan -T 5 -p 43222 127.0.0.1 2>/dev/null" 2>/dev/null || true)
+      case $keys in *" ssh-"*) break ;; esac
+      sleep 2
+      i=$((i + 1))
+    done
+  fi
   if [ -z "$keys" ]; then
     den_die "new instance SSH host key not reachable through Lima 127.0.0.1:43222; update known_hosts by hand"
   fi
@@ -758,6 +937,19 @@ den_ec2_replace() {
   return 0
 }
 
+den_ec2_provision_cmd() {
+  if [ $# -gt 0 ]; then
+    den_die "den vm provision ec2 takes no arguments"
+  fi
+  den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
+  if ! den_ec2_alias_check; then
+    den_die "$DEN_EC2_ALIAS_ERR"
+  fi
+  if ! den_ec2_provision_guest; then
+    den_die "$DEN_EC2_ERR"
+  fi
+}
+
 den_ec2_cmd() {
   local sub=${1:-}
   if [ $# -gt 0 ]; then
@@ -768,9 +960,10 @@ den_ec2_cmd() {
     down) den_ec2_down "$@" ;;
     restart) den_ec2_restart "$@" ;;
     replace) den_ec2_replace "$@" ;;
+    provision) den_ec2_provision_cmd "$@" ;;
     shell) den_ec2_shell "$@" ;;
     status) den_ec2_status "$@" ;;
-    *) den_die "usage: den vm up|down|restart|replace|shell|status ec2" ;;
+    *) den_die "usage: den vm up|down|restart|replace|provision|shell|status ec2" ;;
   esac
 }
 
@@ -835,6 +1028,39 @@ den_ec2_up() {
       den_die "unexpected instance state: $KV_STATE"
       ;;
   esac
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    ui_step "starting the Mac SSM tunnel (127.0.0.1:43226, no Lima or den link)"
+    if ! declare -F den_desktop_tunnel_ensure >/dev/null 2>&1; then
+      DEN_EC2_ERR="lib/desktop.sh is not loaded; cannot start Mac desktop access"
+      ui_warn "$DEN_EC2_ERR"
+      if [ "$do_provision" = 1 ] || [ "$do_bridge" = 1 ]; then
+        return 1
+      fi
+      return 0
+    fi
+    if den_desktop_tunnel_ensure; then
+      ui_ok "ssh $DEN_EC2_SSH_HOST answers (private IP $DEN_EC2_IP)"
+      if [ "$do_provision" = 1 ]; then
+        if ! den_ec2_provision_guest; then
+          den_die "$DEN_EC2_ERR"
+        fi
+      fi
+      if [ "$do_bridge" = 1 ]; then
+        if den_ec2_bridge_ctl enable; then
+          ui_ok "EC2 Mac bridge enabled (code . inbox and browse relay reverse loopback)"
+        else
+          ui_warn "could not enable the EC2 Mac bridge"
+        fi
+      fi
+    else
+      ui_warn "${DEN_DESKTOP_ERR:-Mac SSM tunnel failed}"
+      if [ "$do_provision" = 1 ] || [ "$do_bridge" = 1 ]; then
+        DEN_EC2_ERR=${DEN_DESKTOP_ERR:-Mac SSM tunnel failed}
+        return 1
+      fi
+    fi
+    return 0
+  fi
   ui_step "starting the private link (den link up)"
   if den_ec2_link_cmd up; then
     ui_ok "private link transport started (den link up)"
@@ -880,11 +1106,19 @@ den_ec2_down() {
   fi
   den_ec2_config_load || den_die "$DEN_EC2_CONFIG_ERR"
   den_ec2_bridge_ctl disable >/dev/null 2>&1 || true
-  ui_step "stopping the private link (den link down)"
-  if den_ec2_link_cmd down; then
-    ui_ok "private link transport stopped (den link down)"
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    if declare -F den_desktop_stop_owned >/dev/null 2>&1 && den_desktop_stop_owned; then
+      ui_ok "Mac SSM tunnel stopped (EC2 instance stop follows)"
+    else
+      ui_info "Mac SSM tunnel was not running"
+    fi
   else
-    ui_warn "den link down failed; stop the link by hand: den link down"
+    ui_step "stopping the private link (den link down)"
+    if den_ec2_link_cmd down; then
+      ui_ok "private link transport stopped (den link down)"
+    else
+      ui_warn "den link down failed; stop the link by hand: den link down"
+    fi
   fi
   den_ec2_verify || den_die "$DEN_EC2_ERR"
   case $KV_STATE in
@@ -969,7 +1203,11 @@ den_ec2_status() {
   fi
   printf 'ec2: checks%s\n' "$check_bits"
   tunnel=$(den_ec2_tunnel_status)
-  printf 'ec2: link tunnel=%s (Lima 127.0.0.1:43222, managed by den link)\n' "$tunnel"
+  if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+    printf 'ec2: link tunnel=%s (Mac 127.0.0.1:43226, managed by den desktop)\n' "$tunnel"
+  else
+    printf 'ec2: link tunnel=%s (Lima 127.0.0.1:43222, managed by den link)\n' "$tunnel"
+  fi
   if den_ec2_alias_check; then
     alias_state=ok
     alias_note=""
@@ -999,7 +1237,11 @@ REMOTE
       esac
     done <<<"$idle_out"
   else
-    printf 'ec2: ssh=unreachable (run: den link up, or den vm up ec2)\n'
+    if [ "$(den_ec2_access_mode)" = mac-ssm ]; then
+      printf 'ec2: ssh=unreachable (run: den desktop up)\n'
+    else
+      printf 'ec2: ssh=unreachable (run: den link up, or den vm up ec2)\n'
+    fi
   fi
   return 0
 }

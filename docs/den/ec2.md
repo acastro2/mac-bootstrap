@@ -180,14 +180,21 @@ instance is running and before waiting for SSH. `den vm down ec2` runs
 `den vm restart ec2` does both through down then up; `den vm replace ec2`
 does it around the replacement flow described below).
 
-The Mac has no AWS CLI. The Mac runs AWS CLI commands inside the Lima guest
-over `ssh lima-agent`. Configure the AWS profile in Lima, not on the Mac, and
-never copy AWS credentials onto EC2. The Lima AWS SSO token expires: when it
-does, `den-link-transport.service` and `den-link.service` restart-loop with
-`AWS identity check failed`, Lima port `43222` is closed, and Mac
-`ssh den-ec2`/Rex fails with `Connection closed by UNKNOWN port 65535`.
-Renew the SSO session with the `aws-sso-login` skill, then check
-`ss -Hltn '( sport = :43222 )'` in Lima.
+By default the Mac has no AWS CLI: Mac commands run AWS CLI inside the Lima
+guest over `ssh lima-agent` and never copy AWS credentials onto EC2. The Lima
+AWS SSO token expires: when it does, `den-link-transport.service` and
+`den-link.service` restart-loop with `AWS identity check failed`, Lima port
+`43222` is closed, and Mac `ssh den-ec2`/Rex fails with
+`Connection closed by UNKNOWN port 65535`. Renew the SSO session with the
+`aws-sso-login` skill, then check `ss -Hltn '( sport = :43222 )'` in Lima.
+
+For Mac-only access without Lima, set `DEN_EC2_ACCESS=mac-ssm` in the Mac's
+0600 `~/.config/den/link.env`, install `aws` and `session-manager-plugin` on
+the Mac, pin the `den-ec2` alias ProxyCommand to `nc 127.0.0.1 43226`, and use
+`den desktop up|down|status` (see [access.md](access.md)). In that mode AWS
+CLI calls run on the Mac, `den link` is not used, and the tunnel listens on
+`127.0.0.1:43226`. This is the path to remove Lima from the cloud control
+plane once the Mac AWS SSO profile is configured.
 
 ## Mac SSH alias
 
