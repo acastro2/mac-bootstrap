@@ -93,11 +93,20 @@ Usage:
   den sessions export       pack agent session data into ~/.local/state/den/exports
   den sessions import <file> [--yes]
                             restore agent session data (snapshot first)
+  den sessions move <session> lima|ec2
+                            move one idle session and its worktree between Lima and EC2
   den clean [--dry-run] [--host-drift] [--yes]
                             remove only what den declares; snapshot first
   den registry list | check  managed install registry (lib/registry.sh)
-  den vm up|down|restart|shell|status|logs|rebuild|obsidian-sync|pair
-                            the Lima agent VM (lib/vm.sh)
+  den vm list [ls]          list workstations: name, provider, alias, state, capabilities
+  den vm <verb> <name> [args]
+                            run a verb on a Lima or EC2 workstation (lib/workstation.sh)
+  den vm up|down|status|shell|restart|replace [ec2]
+                            the Lima agent VM, or EC2 when ec2 is named (lib/vm.sh)
+  den vm logs|rebuild|obsidian-sync|pair
+                            more VM commands (lib/vm.sh)
+  den link up|down|status|share|unshare lima|ec2 SOURCE_PORT [DEST_PORT]
+                            private port link between Lima and EC2
   den pair [--stop|--status]
                             phone pair link for the VM's OpenCode (Wi-Fi, on demand)
   den update                git pull --ff-only, then den up
@@ -181,11 +190,20 @@ den sessions export          pack session data into
                              ~/.local/state/den/exports/agent-sessions-<stamp>.tar.gz
 den sessions import <file> [--yes]
                              verify the archive, snapshot current data, then swap
+den sessions move <session> lima|ec2
+                             move one idle OpenCode session, its worktree and
+                             portable Harness context to the named destination
+                             over the pinned lima-agent / den-ec2 SSH aliases.
+                             Each move gets a fresh session id, fresh message
+                             ids and a fresh worktree path; old frozen copies
+                             and unrelated sessions are never overwritten
 
 The export includes ~/.claude.json, which holds account state and may hold
 credentials: carry the file by AirDrop or USB, and delete it when done. Import
 refuses without a terminal or --yes, and keeps the newest 5 snapshots in
-~/.local/state/den/snapshots.
+~/.local/state/den/snapshots. Move refuses an active session, an existing
+target, secrets, path traversal and partial bundles; it forwards no SSH agent
+and syncs no SQLite database. See docs/den/transfer.md.
 EOF
       ;;
     clean)
@@ -206,11 +224,24 @@ EOF
       ;;
     vm)
       cat <<'EOF'
-den vm up|down|restart|shell|status|logs|rebuild|obsidian-sync|pair
+den vm list|ls
+den vm <verb> <name> [args]
+den vm up|down|status|shell|restart|replace [ec2]
+den vm logs|rebuild|obsidian-sync|pair
 
-Manages the Lima agent VM and the vm-up login agent (lib/vm.sh). `down` stops
-the login agent and Lima autostart before the VM, so nothing restarts it.
-`restart` is `down` then `up`.
+Manages registered workstations (~/.config/den/workstations), the Lima agent
+VM (local), the EC2 VM (ec2), and the vm-up login agent (lib/vm.sh and
+lib/workstation.sh). `down` stops the login agent and Lima autostart before
+the VM, so nothing restarts it. `restart` is `down` then `up`.
+EOF
+      ;;
+    link)
+      cat <<'EOF'
+den link up|down|status|share|unshare lima|ec2 SOURCE_PORT [DEST_PORT]
+
+Opens or closes a private port link between Lima and EC2. `up` creates the
+link, `down` closes it, `status` shows links, and `share`/`unshare` add or
+remove a shared port. The destination side is lima or ec2.
 EOF
       ;;
     pair)

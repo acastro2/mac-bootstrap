@@ -10,10 +10,13 @@
 #                `limactl start` on a missing instance: Lima would create a
 #                default VM with the home folder mounted.
 #   browse relay 127.0.0.1:19988 answers on the Mac, else `browse serve` (PID
-#                tracked, one try a minute).
+#                tracked, one try a minute). When the EC2 bridge marker is
+#                enabled, the Mac relay yields to the EC2 local forward.
 #   tunnel       `rex -S vm forward new -R 19988...` in the foreground; every
 #                minute the relay is probed inside the guest too, and the
-#                script exits so launchd rebuilds a dead tunnel.
+#                script exits so launchd rebuilds a dead tunnel. For EC2 the
+#                opt-in bridge runs `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988
+#                den-ec2`, so the Mac browser reaches the EC2 browse relay.
 #   rex link     `rex -S vm events` watches the VM Rex connection; a drop wakes
 #                the watch loop within seconds, and reconnect runs a heal pass
 #                at once (60 s poll stays as a backstop).
@@ -45,6 +48,8 @@ BOOTSTRAP="${VM_UP_BOOTSTRAP:-$DEN_ROOT/bin/den up}"
 BROWSE="$HOME/.local/bin/browse"
 REX_CLI="${REX_CLI:-$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex}"
 SSH_CFG="$HOME/.lima/$VM/ssh.config"
+EC2_SSH="${DEN_EC2_SSH_HOST:-den-ec2}"
+EC2_MARKER="$STATE/ec2-bridge.enabled"
 # launchd gives a bare PATH; Homebrew goes AFTER the caller's PATH so a
 # caller's (or a test's) commands win.
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
@@ -236,6 +241,12 @@ ensure_vm() {
 # ── Relay ────────────────────────────────────────────────────────────
 ensure_relay() {
   local pid now last
+  # With the EC2 bridge enabled, the EC2 browse relay owns Mac port 19988
+  # through `ssh -N -L`. Starting a local browse serve here would squat the
+  # port and block that tunnel.
+  if [ -f "$EC2_MARKER" ]; then
+    return 1
+  fi
   relay_up && return 0
   pid=$(state_get browse.pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -332,7 +343,7 @@ recent_opens() {
 
 # open_line PATH: the one thing the guest may ask the Mac to do.
 open_line() {
-  local p=${1:-} enc="" now last last_t last_p
+  local p=${1:-} alias=${2:-lima-$VM} enc="" now last last_t last_p
   if [ -z "$p" ]; then
     log "refused code request: empty path"
     return 1
@@ -373,8 +384,8 @@ open_line() {
   # </dev/null: code would otherwise inherit the request stream as stdin and
   # eat the requests behind this one. Backgrounded so a slow launch never
   # stalls the bridge; the caller waits for it.
-  code --folder-uri "vscode-remote://ssh-remote+lima-$VM$enc" </dev/null >/dev/null 2>&1 &
-  log "opened VS Code on $p"
+  code --folder-uri "vscode-remote://ssh-remote+$alias$enc" </dev/null >/dev/null 2>&1 &
+  log "opened VS Code on $p ($alias)"
 }
 
 open_bridge() {
@@ -400,6 +411,189 @@ open_bridge() {
         state_set bridge.offset "$off"
       done < <(ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
         -F "$SSH_CFG" "lima-$VM" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" 2>/dev/null)
+    fi
+    sleep 10 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+}
+
+# ── EC2 bridge (opt-in marker: ~/.local/state/rex-vm/ec2-bridge.enabled) ──
+# The EC2 workstation is never started or managed here. When the marker
+# exists (den vm up ec2 --bridge), the Mac opens connections to EC2 over
+# `ssh den-ec2` (SSM tunnel in Lima): a local forward from Mac 19988 to the
+# EC2 browse relay for the paired browser and a code . request stream that
+# opens VS Code. It also runs ec2-port-mirror.sh, an event-driven port mirror
+# driven by Rex ports_changed events: EC2 dev ports 1024-9999 are forwarded to
+# the Mac, skipping 19988 and any port with a busy local listener. No agent
+# forwarding, no public ports, no credential files copied. With no marker this
+# loop only tests for the file every 10 s and writes nothing.
+ec2_watch_loop() {
+  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line
+  trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${marker_pid:-}" ] && kill "$marker_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
+  rm -f "$fifo"
+  mkfifo "$fifo" 2>/dev/null || { log "ec2: mkfifo failed"; return 1; }
+  while [ -f "$EC2_MARKER" ]; do
+    if [ ! -f "$STATE/ec2-bridge.offset" ]; then
+      # shellcheck disable=SC2016  # expanded in the EC2 guest.
+      size=$(to_run 15 ssh -o BatchMode=yes -o ConnectTimeout=8 -o ForwardAgent=no "$EC2_SSH" \
+        'stat -c %s "$HOME/.local/state/vm-open/requests" 2>/dev/null || echo 0' 2>/dev/null |
+        tr -d '\r' | head -n 1) || size=0
+      case ${size:-} in ''|*[!0-9]*) size=0 ;; esac
+      state_set ec2-bridge.offset "$size"
+    fi
+    off=$(state_get ec2-bridge.offset)
+    case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    # shellcheck disable=SC2016  # expanded in the EC2 guest.
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+      -o ForwardAgent=no "$EC2_SSH" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" \
+      >"$fifo" 2>/dev/null &
+    ssh_pid=$!
+    exec 3<"$fifo"
+    # Blocking read keeps a request split by a stall whole; Bash 3.2's -t
+    # discards the prefix. A sleeping child ends that read when the marker
+    # goes away, so opt-out does not hang or leave children behind.
+    (
+      sp=""
+      trap 'kill "${sp:-}" 2>/dev/null || true; exit 0' TERM INT
+      while [ -f "$EC2_MARKER" ]; do
+        sleep 1 &
+        sp=$!
+        wait "$sp" 2>/dev/null || true
+        sp=""
+      done
+      kill "$ssh_pid" 2>/dev/null || true
+    ) &
+    marker_pid=$!
+    while IFS= read -r line <&3; do
+      [ -f "$EC2_MARKER" ] || break
+      [ -n "$line" ] || continue
+      open_line "$line" "$EC2_SSH" || true
+      off=$((off + $(printf '%s' "$line" | wc -c | tr -d ' ') + 1))
+      state_set ec2-bridge.offset "$off"
+    done
+    kill "$marker_pid" 2>/dev/null || true
+    wait "$marker_pid" 2>/dev/null || true
+    marker_pid=""
+    exec 3<&-
+    kill "$ssh_pid" 2>/dev/null || true
+    wait "$ssh_pid" 2>/dev/null || true
+    ssh_pid=""
+    [ -f "$EC2_MARKER" ] || break
+    sleep 5 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+  rm -f "$fifo"
+}
+
+# The local forward needs Mac loopback port 19988 free. A `browse serve`
+# started by browse mcp or an earlier vm-up run may hold it. Kill only a
+# process owned by this user whose command is `browse serve`; an unrelated
+# listener is left alone and the SSH forward fails closed with
+# ExitOnForwardFailure.
+ec2_release_local_relay() {
+  local pids pid cmd killed=0
+  pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)
+  for pid in $pids; do
+    cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || continue
+    case $cmd in
+      *"browse serve"*)
+        kill "$pid" 2>/dev/null || true
+        killed=1
+        ;;
+    esac
+  done
+  pid=$(state_get browse.pid)
+  case ${pid:-} in
+    ''|*[!0-9]*) ;;
+    *)
+      if kill -0 "$pid" 2>/dev/null; then
+        cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || cmd=""
+        case $cmd in
+          *"browse serve"*)
+            kill "$pid" 2>/dev/null || true
+            killed=1
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ "$killed" = 1 ]; then
+    sleep 1
+  fi
+}
+
+ec2_bridge_loop() {
+  local tunnel_pid="" watch_pid="" ports_pid="" sleep_pid="" tunnel_next=0 ports_next=0 now was_enabled=0
+  local ports_host="${DEN_EC2_REX_HOST:-$EC2_SSH}"
+  trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; if [ -n "${ports_pid:-}" ]; then kill "$ports_pid" 2>/dev/null || true; wait "$ports_pid" 2>/dev/null || true; fi; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
+  while :; do
+    if [ -f "$EC2_MARKER" ]; then
+      was_enabled=1
+      now=$(date +%s)
+      if [ -z "$tunnel_pid" ] || ! kill -0 "$tunnel_pid" 2>/dev/null; then
+        tunnel_pid=""
+        if [ "$now" -ge "$tunnel_next" ]; then
+          ec2_release_local_relay
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o ForwardAgent=no -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none -N \
+            -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$EC2_SSH" \
+            >>"$STATE/ec2-bridge.log" 2>&1 &
+          tunnel_pid=$!
+          log "ec2: browse local forward requested (Mac 127.0.0.1:$PORT -> EC2 127.0.0.1:$PORT via $EC2_SSH)"
+          tunnel_next=$((now + 60))
+        fi
+      fi
+      if [ -z "$watch_pid" ] || ! kill -0 "$watch_pid" 2>/dev/null; then
+        ec2_watch_loop &
+        watch_pid=$!
+      fi
+      if [ -n "$ports_pid" ] && ! kill -0 "$ports_pid" 2>/dev/null; then
+        wait "$ports_pid" 2>/dev/null || true
+        ports_pid=""
+        ports_next=$((now + 60))
+        log "ec2: port mirror exited; restart no sooner than 60s"
+      fi
+      if [ -z "$ports_pid" ] && [ "$now" -ge "$ports_next" ]; then
+        if [ ! -x "$HERE/ec2-port-mirror.sh" ] || [ ! -x "$REX_CLI" ] || ! command -v jq >/dev/null 2>&1; then
+          if [ "$(state_get ec2-ports.warned)" != 1 ]; then
+            log "ec2: port mirror not started: jq, REX_CLI, or ec2-port-mirror.sh missing"
+            state_set ec2-ports.warned 1
+          fi
+        else
+          DEN_EC2_REX_HOST="$ports_host" EC2_SSH="$EC2_SSH" \
+            VM_UP_STATE_DIR="$STATE" REX_CLI="$REX_CLI" \
+            "$HERE/ec2-port-mirror.sh" </dev/null >>"$STATE/ec2-port-mirror.log" 2>&1 &
+          ports_pid=$!
+          ports_next=$((now + 60))
+          log "ec2: port mirror started"
+        fi
+      fi
+    elif [ "$was_enabled" = 1 ]; then
+      was_enabled=0
+      if [ -n "$watch_pid" ]; then
+        kill "$watch_pid" 2>/dev/null || true
+        wait "$watch_pid" 2>/dev/null || true
+        watch_pid=""
+      fi
+      if [ -n "$tunnel_pid" ]; then
+        kill "$tunnel_pid" 2>/dev/null || true
+        wait "$tunnel_pid" 2>/dev/null || true
+        tunnel_pid=""
+        log "ec2: bridge stopped"
+      fi
+      if [ -n "$ports_pid" ]; then
+        kill "$ports_pid" 2>/dev/null || true
+        wait "$ports_pid" 2>/dev/null || true
+        ports_pid=""
+        log "ec2: port mirror stopped"
+      fi
+      tunnel_next=0
+      ports_next=0
+      state_set ec2-ports.warned ""
     fi
     sleep 10 &
     sleep_pid=$!
@@ -647,6 +841,7 @@ watch_loop &
 WATCH_PID=$!
 state_set watch.pid "$WATCH_PID"
 open_bridge &
+ec2_bridge_loop &
 if [ "$EVENTS" = 1 ] && [ -x "$REX_CLI" ]; then
   watch_events "$WATCH_PID" &
 fi
