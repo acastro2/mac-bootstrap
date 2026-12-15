@@ -1,0 +1,15 @@
+[Unit]
+Description=Browse relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/browse serve
+Restart=on-failure
+RestartSec=3
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

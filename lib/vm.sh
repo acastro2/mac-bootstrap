@@ -283,12 +283,62 @@ den_vm_rex_cli() {
 }
 
 # ── den vm ───────────────────────────────────────────────────────────
+den_vm_usage() {
+  cat <<'EOF'
+den vm list | ls                 list workstations: name, provider, alias, state, capabilities
+den vm <verb> <name> [args]      run a verb on a Lima or EC2 workstation
+den vm up|down|restart|shell|status|logs|rebuild|backup|restore|pair [args]
+                                 the default Lima agent VM (no name)
+den vm resources                 show VM sizing
+den vm up|down|restart|replace|provision|shell|status ec2 [args]
+                                 EC2 compatibility selector (same as name ec2)
+den vm obsidian-sync             restart the guest's obsidian-sync service
+Verbs: Lima: up down restart shell status logs rebuild backup restore pair
+       EC2:  up down restart replace provision snapshot shell status
+EOF
+}
+
 den_cmd_vm() {
-  local sub=${1:-status}
+  local sub=${1:-status} ws_name=""
   if [ $# -gt 0 ]; then
     shift
   fi
   den_config_load
+  case $sub in
+    list|ls)
+      if [ $# -gt 0 ]; then
+        den_die "den vm list takes no arguments"
+      fi
+      den_ws_list
+      return 0
+      ;;
+    help|-h|--help)
+      den_vm_usage
+      return 0
+      ;;
+  esac
+  # Unified workstation dispatch: `den vm <verb> <name> [args]`.
+  case $sub in
+    up|down|restart|replace|provision|snapshot|shell|status|logs|rebuild|backup|restore|pair)
+      if declare -F ws_is_workstation >/dev/null 2>&1 && [ $# -gt 0 ] && ws_is_workstation "${1:-}"; then
+        ws_name=$1
+        shift
+        ws_run "$sub" "$ws_name" "$@"
+        return
+      fi
+      ;;
+  esac
+  # Opt-in EC2 provider fallback: `den vm up|down|restart|replace|shell|status ec2 ...`.
+  # Lima stays the default; every path without `ec2` is unchanged.
+  case $sub in
+    up|down|restart|replace|provision|snapshot|shell|status)
+      if [ "${1:-}" = ec2 ]; then
+        shift
+        den_ec2_cmd "$sub" "$@"
+        return
+      fi
+      ;;
+  esac
   case $sub in
     resources) den_vm_resources && den_vm_resources_line ;;
     up) den_vm_up "$@" ;;
@@ -302,7 +352,10 @@ den_cmd_vm() {
     backup) den_vm_backup "$@" ;;
     restore) den_vm_restore "$@" ;;
     pair) den_vm_pair "$@" ;;
-    *) den_die "usage: den vm resources|up|down|restart|shell|status|logs|rebuild|obsidian-sync|backup|restore|pair" ;;
+    *)
+      den_vm_usage >&2
+      den_die "usage: den vm list|resources|up|down|restart|shell|status|logs|rebuild|obsidian-sync|backup|restore|pair [name] (or up|down|restart|replace|shell|status ec2)"
+      ;;
   esac
 }
 
