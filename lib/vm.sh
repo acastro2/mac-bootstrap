@@ -25,11 +25,12 @@ den_vm_to() { # den_vm_to SECONDS CMD...
 # Every core: an idle vCPU costs the Mac nothing. RAM: the larger of half and
 # RAM minus 12 GiB, never above RAM minus 8 GiB, because Apple Virtualization
 # never gives RAM the guest touched back to macOS (no free page reporting;
-# measured: a guest drop_caches did not shrink the VM process). Half the free
-# disk, capped at 200 GiB. HOST_NCPU, HOST_MEM_BYTES and HOST_FREE_BYTES override
-# the facts; tests use them so sizing never reads the test machine.
+# measured: a guest drop_caches did not shrink the VM process). Disk:
+# VM_DISK_GB in config.env is the target; empty means half the free disk, capped
+# at 200 GiB and never below 40 GiB. HOST_NCPU, HOST_MEM_BYTES and HOST_FREE_BYTES
+# override the facts; tests use them so sizing never reads the test machine.
 den_vm_resources() {
-  local ncpu mem_bytes free_bytes mem_gib free_gib
+  local ncpu mem_bytes free_bytes mem_gib free_gib disk_target
   ncpu="${HOST_NCPU:-$(sysctl -n hw.ncpu 2>/dev/null || true)}"
   mem_bytes="${HOST_MEM_BYTES:-$(sysctl -n hw.memsize 2>/dev/null || true)}"
   # -P: one line per file, so a long device name cannot push the free column
@@ -52,12 +53,21 @@ den_vm_resources() {
   if [ "$VM_MEM_GB" -lt 4 ]; then
     VM_MEM_GB=4
   fi
-  VM_DISK_GB=$((free_gib / 2))
-  if [ "$VM_DISK_GB" -gt 200 ]; then
-    VM_DISK_GB=200
-  fi
-  if [ "$VM_DISK_GB" -lt 40 ]; then
-    VM_DISK_GB=40
+  # VM_DISK_GB from config.env wins when it is a positive number: it is the target.
+  case ${VM_DISK_GB:-} in
+    ''|*[!0-9]*|0) disk_target=0 ;;
+    *) disk_target=$VM_DISK_GB ;;
+  esac
+  if [ "$disk_target" -gt 0 ]; then
+    VM_DISK_GB=$disk_target
+  else
+    VM_DISK_GB=$((free_gib / 2))
+    if [ "$VM_DISK_GB" -gt 200 ]; then
+      VM_DISK_GB=200
+    fi
+    if [ "$VM_DISK_GB" -lt 40 ]; then
+      VM_DISK_GB=40
+    fi
   fi
   VM_FREE_GB=$free_gib
   VM_LOW_DISK=false
