@@ -26,7 +26,12 @@ dst="$HOME/.local/bin/code"
 tmp=$(mktemp "${TMPDIR:-/tmp}/code-shim.XXXXXX") || exit 1
 trap "rm -f \"$tmp\"" EXIT
 cat >"$tmp"
-if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+if [ -L "$dst" ]; then
+  bak="$dst.bak.$(date +%Y%m%d%H%M%S)"
+  mv "$dst" "$bak"
+  install -m 755 "$tmp" "$dst"
+  printf "code shim: repaired (backup %s)\n" "$bak"
+elif [ ! -e "$dst" ]; then
   mkdir -p "$HOME/.local/bin"
   install -m 755 "$tmp" "$dst"
   printf "code shim: installed\n"

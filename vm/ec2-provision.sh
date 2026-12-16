@@ -114,7 +114,12 @@ chmod 700 "$HOME/.local/state/vm-open"
 #    from vm/ec2-code-shim, and keep the replaced file as code.bak.<stamp>.
 shim_src="$REPO_DIR/vm/ec2-code-shim"
 [ -f "$shim_src" ] || die "missing $shim_src in the den checkout"
-if [ ! -e "$HOME/.local/bin/code" ] && [ ! -L "$HOME/.local/bin/code" ]; then
+if [ -L "$HOME/.local/bin/code" ]; then
+  bak="$HOME/.local/bin/code.bak.$(date +%Y%m%d%H%M%S)"
+  mv "$HOME/.local/bin/code" "$bak"
+  install -m 755 "$shim_src" "$HOME/.local/bin/code"
+  say "repaired code shim at $HOME/.local/bin/code (backup $bak)"
+elif [ ! -e "$HOME/.local/bin/code" ]; then
   mkdir -p "$HOME/.local/bin"
   install -m 755 "$shim_src" "$HOME/.local/bin/code"
   say "installed code shim at $HOME/.local/bin/code"
