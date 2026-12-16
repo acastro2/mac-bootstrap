@@ -1,0 +1,12 @@
+[Unit]
+Description=Den EC2 idle-stop timer (every 5 minutes)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+AccuracySec=1min
+Unit=den-ec2-idle.service
+
+[Install]
+WantedBy=timers.target

@@ -11,6 +11,8 @@ den_phase secrets \
   --needs "secrets"
 
 phase_secrets() {
+  # Render individual secret files before den_render_env, which purges the source file.
+  den_render_secret_files "$HOME/.config/opencode/.secrets"
   # den_render_env reports the key count, never a value, and refuses to
   # replace the file with an empty set.
   den_render_env "$HOME/.config/zsh/.api-keys.zsh"

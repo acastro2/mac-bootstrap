@@ -1,0 +1,11 @@
+[Unit]
+Description=Den EC2 idle-stop check (powers off only the opted-in instance)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/den/ec2-idle.sh run
+StateDirectory=den-ec2
+StateDirectoryMode=0700
+TimeoutStartSec=60

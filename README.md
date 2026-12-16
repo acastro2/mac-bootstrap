@@ -96,10 +96,14 @@ Then every phase runs unattended. Each one ends **done**, **skipped** (with the 
 | `den setup` | A short wizard that edits `config.env`. |
 | `den secrets import <file>` / `den secrets status` | Use a `den.json` file when 1Password is not reachable. Import records the file; the next run that writes the keys deletes it. |
 | `den vm up` / `down` / `restart` / `shell` / `status` / `logs` / `rebuild` / `obsidian-sync` | The agent VM. `down` really stops it: it turns off both login agents first, so nothing starts it again. `obsidian-sync` restarts the guest sync service. |
+| `den vm list` / `den vm <verb> <name>` | Workstation registry and provider contract for local Lima or cloud EC2. Built-ins are `local` (Lima) and `ec2`; named workstations use `~/.config/den/workstations/<name>.env`. Details: [docs/den/workstation.md](docs/den/workstation.md). |
+| `den vm up` / `down` / `restart` / `replace` / `shell` / `status` `ec2` | Opt-in 64-core EC2 workstation beside Lima with home on a separate encrypted EBS data volume. `up` starts an existing instance; `down` stops (never terminates); `replace` launches a fresh instance around the same data volume and leaves the old instance stopped for rollback. No AWS CLI on the Mac: AWS calls run in Lima through `ssh lima-agent`, and SSH reaches EC2 through the preconfigured `den-ec2` alias and the SSM loopback tunnel in Lima. Opt-in setup copies no privilege rules, kernel packages or raw credentials; the Mac bridge (`code .`, paired browser local forward, Rex SSH) is opt-in and idle when disabled; the independent EC2 60-minute idle-stop timer resets on boot and exempts only precise known idle infrastructure. Details: [docs/den/ec2.md](docs/den/ec2.md). |
+| `den desktop up` / `down` / `status` | Mac-only EC2 access with `DEN_EC2_ACCESS=mac-ssm`: user SSM tunnel on Mac `127.0.0.1:43226`, no Lima or `den link`. Verify and control the tunnel without starting/stopping EC2. |
 | `den permissions` / `den permissions fix` | The macOS privacy grants: check them, or walk the Settings panes. |
 | `den clean [--dry-run] [--host-drift] [--yes]` | Remove only what den installed. `--host-drift` lists undeclared Homebrew leaves. It shows the plan and asks you to type `clean`. `--yes` skips that for den's own installs, never with `--host-drift`. |
 | `den sessions export` / `import <file>` | Move agent chats to a new Mac. Import takes a snapshot first and never leaves you half-restored. |
 | `den update` | `git pull --ff-only`, then `den up`. |
+| `den nightly` | Mac and EC2 Linux: unattended 04:00 pull, Homebrew upgrade, `den up`, and idle-only Rex or host/VM restart. |
 
 ![den phases: every phase, its toggle, what it needs, and what it does](docs/den/img/den-phases.png)
 
@@ -109,9 +113,9 @@ The VM is the dev box. The Mac keeps what needs the Mac.
 
 | Where | What |
 | --- | --- |
-| **Both** | Claude Code, OpenCode and their configs and skills, git, gh, the shell (zsh, Zim, starship, carapace, fzf, eza, bat, ripgrep, fd, jq, yq, neovim, gum), Rex Agent Restore, uv, ffmpeg |
-| **Mac only** | 1Password, Rex, Lima, VS Code with Remote-SSH, the browse relay, Obsidian, Hex and the scribe stack, peekaboo, Rectangle, the desktop apps, shellcheck for this repo |
-| **VM only** | mise and every toolchain (Node LTS, .NET LTS, latest Go, Python, OpenTofu, pnpm), Docker Engine, kubectl, k9s, helm, awscli, the Snowflake CLI, PostgreSQL (latest), redis, Playwright, browser-use, asdf, opentunnel, the Rex server, Obsidian Headless |
+| **Both** | Claude Code, OpenCode and their configs and skills, the Claude plugins enabled in `settings.json`, git, gh (alias `co`), the shell (zsh, Zim, starship, carapace, fzf, eza, bat, ripgrep, fd, jq, yq, neovim, gum), Rex Agent Restore, uv, ffmpeg |
+| **Mac only** | 1Password, Rex, Lima, VS Code with Remote-SSH, the browse relay, Obsidian, Hex and the scribe stack, peekaboo, Rectangle, the desktop apps, shellcheck for this repo, the Session Manager plugin cask |
+| **VM only** | mise and every toolchain (Node LTS, .NET LTS, latest Go, Python, OpenTofu, pnpm), Docker Engine, kubectl, k9s, helm, awscli, the Snowflake CLI, PostgreSQL (latest), redis, Playwright, browser-use, Unity Gateway (`ug`, `ucode`), Pants, the Session Manager plugin, `oc-watchdog` and `vm-disk-cleanup`, asdf, opentunnel, the Rex server, Obsidian Headless |
 
 `Brewfile` is the Mac list, `Brewfile.linux` is the VM list. `den doctor` on the Mac reports anything installed that the Mac `Brewfile` does not declare, with the command to remove it. A VM-only tool installed on the Mac counts as drift too. Nothing is removed until you run `den clean --host-drift` and confirm.
 
@@ -121,8 +125,11 @@ The VM is the dev box. The Mac keeps what needs the Mac.
 flowchart TD
   A[den up] --> P[Preflight: what can this machine do?<br/>sudo · network · 1Password · gh · disk]
   P --> H[Ask everything now<br/>sudo once · op · gh · ob · privacy panes]
-  H --> R[Phases, unattended, in order]
-  R --> D{each phase}
+  H --> R[Mac phases up to secrets]
+  R --> FG[Remaining Mac phases]
+  R -->|DEN_PARALLEL=1| VM[VM lane in background<br/>vm · vm-mcp · vm-backup · vm-harness]
+  FG & VM --> J[Join VM lane + print its log]
+  J --> D{each phase}
   D -->|needs met| OK[done]
   D -->|missing access| SK[skipped: reason + fix]
   D -->|error| FL[failed: reason + fix, run continues]
@@ -130,7 +137,7 @@ flowchart TD
   S --> F[den fix reruns only skipped and failed]
 ```
 
-The VM phase runs the same `den` inside the guest. It streams the Mac's checkout in first, so the guest always runs the same version as the Mac, with no push and no clone.
+With `DEN_PARALLEL=1` (the default), the VM phases run in one background lane after `secrets` while the remaining Mac phases finish, then join before the summary. The VM phase runs the same `den` inside the guest. It streams the Mac's checkout in first, so the guest always runs the same version as the Mac, with no push and no clone.
 
 ## Self-healing
 
@@ -146,6 +153,73 @@ A login agent, `io.mac-bootstrap.vm-up`, keeps the VM side working with nothing 
 | A Node upgrade breaks the browse link, or the Rex server, Docker or vault sync stops | within 5 minutes | `vm/guest-heal.sh` repairs it inside the VM. |
 
 `den vm down` is how you keep the VM off, because it turns the login agents off first. Logs: `den vm logs`.
+
+## Staying current
+
+A macOS launchd agent (`io.mac-bootstrap.nightly`, installed by `lib/phases/80-nightly.sh`) runs `den nightly` at 04:00 every night, or when the Mac wakes from sleep. It keeps the Mac and the VM updated without killing live agent work.
+
+On an EC2 Linux host (detected via `/sys/class/dmi/id/sys_vendor`, or any Linux host with `DEN_NIGHTLY_LOCAL=1`), the same `nightly` phase installs `den-nightly.service` and `den-nightly.timer` in `~/.config/systemd/user/` with `Nice=10` and `IOSchedulingClass=idle` so upgrades do not starve running agents. Set `DEN_NIGHTLY_TZ` in `~/.config/den/local.env` (for example `DEN_NIGHTLY_TZ="America/Chicago"`) when the host clock is UTC. Lima guests stay driven by the Mac and never install the timer unless `DEN_NIGHTLY_LOCAL=1` is set.
+
+| Host | Scheduler | When | What runs | Log | Turn off |
+| --- | --- | --- | --- | --- | --- |
+| **Mac + Lima VM** | launchd `io.mac-bootstrap.nightly` | 04:00 local (or wake) | `git pull --ff-only`, `DEN_BREW_UPGRADE=1 den up` (Mac + VM), idle-gated guest `rex.service` or `den vm restart` | `~/.local/state/den/nightly.log` | `DEN_NIGHTLY=0` + `den up --only=nightly` |
+| **EC2 Linux box** | systemd user `den-nightly.timer` | 04:00 host time or `DEN_NIGHTLY_TZ` (`Persistent=true`) | `git pull --ff-only`, `DEN_BREW_UPGRADE=1 den up`, local idle-gated `rex.service` or `sudo -n systemctl reboot` | `~/.local/state/den/nightly.log` | `DEN_NIGHTLY=0` + `den up --only=nightly` |
+
+```mermaid
+flowchart LR
+  A[04:00 launchd / systemd: den nightly] --> B[git pull --ff-only<br/>default branch + clean tree only]
+  B --> C[DEN_BREW_UPGRADE=1 den up<br/>brew update + brew bundle --upgrade]
+  C --> D[Idle check<br/>vm/rex-idle-restart.sh]
+  D -->|pending + every pane idle| E[Restart rex.service<br/>or reboot on reboot-required]
+  D -->|any pane busy| F[Wait for next night]
+  D -->|nothing pending| G[No restart]
+  E & F & G --> H[Write last-nightly.json]
+  H -->|any failure| I[macOS notification or log + den dashboard]
+```
+
+**What never happens on its own:**
+
+- Never restarts the Rex server or the VM/host while any terminal pane is busy. A pane is idle only when `program_status` reports `idle` (or has no record) and the foreground process is a shell (`zsh`, `bash`, `sh`) or a resumable agent (`claude`, `opencode`) that reported `idle`. Any other foreground command (a build, server, `ssh`, `tail`, `vim`) or any non-idle status marks the pane busy, and the restart waits for the next night.
+- Never pulls when the checkout is on a feature branch or has uncommitted changes.
+- Never prompts for sudo or 1Password (runs with `DEN_UI=plain` and no TTY; phases that need secrets skip when 1Password does not answer). On EC2, a pending reboot skips with a log line if passwordless sudo is unavailable.
+- Never runs `den vm backup` (backups stay manual).
+
+**How to turn it off:** set `DEN_NIGHTLY=0` in `~/.config/den/local.env` (or `config.env`) and run `den up --only=nightly`. On macOS, that unloads `io.mac-bootstrap.nightly` and removes `~/Library/LaunchAgents/io.mac-bootstrap.nightly.plist`. On EC2 Linux, it disables `den-nightly.timer` and removes `den-nightly.service` and `den-nightly.timer`.
+
+**Logs and status:** full output goes to `~/.local/state/den/nightly.log`. The last run summary lives in `~/.local/state/den/last-nightly.json`, and `den` shows one status line for it on the dashboard. Check idle state manually with `bash vm/rex-idle-restart.sh --check`.
+
+## Rex inside the den
+
+The `rex-config` phase (`lib/phases/55-rex-config.sh`) keeps the VM's Rex binary current and installs den's Rex config (`vm/rex/den.lua`). It runs only on Linux and is gated by `DEN_REX`.
+
+- **Upgrade:** checks `https://blob.superlogical.com/api/releases/rex/stable`, downloads the matching Linux tarball, checks its `sha256`, verifies `./rex version`, and swaps `~/.local/bin/rex` atomically. It never restarts the running Rex server. Restart when you are ready with `systemctl --user restart rex.service` (this ends running programs, and resume rules bring agents back).
+- **Config:** symlinks `~/.config/rex/den.lua` to `vm/rex/den.lua`, adds a guarded `pcall(require, "den")` block to `~/.config/rex/init.lua` without touching other lines, and validates with `~/.local/bin/rex config check`. Reload into a running server with `rex config reload`.
+
+### Palette actions
+
+All four actions live in category `den` and ship with no default key bindings.
+
+| Action | What it does |
+| --- | --- |
+| `den_open_project` | Picks a git repo under `~/Developer` and opens a shell window there (label: repo basename). |
+| `den_open_opencode` | Picks a git repo under `~/Developer` and opens a window running `opencode` in that directory. |
+| `den_open_claude` | Picks a git repo under `~/Developer` and opens a window running `claude` in that directory. |
+| `den_status` | Opens a shell window and runs `den` so the dashboard stays readable. |
+
+Bind any action to a key in `~/.config/rex/init.lua`:
+
+```lua
+rex.bind("cmd+shift+o", "den_open_project")
+```
+
+### Resume rules
+
+`vm/rex/den.lua` registers two `detect` resume rules so OpenCode sessions come back after a Rex restart:
+
+- `opencode-session`: matches `opencode -s <id>` (or `--session <id>`).
+- `opencode-session-dir`: matches `opencode -s <id> <dir>` for any directory under `~`.
+
+A plain `opencode` (new empty chat) is not matched. Claude Code uses Rex's built-in rule.
 
 ## Secrets: one Document
 
@@ -185,11 +259,12 @@ den never enables Developer Tools mode, never calls `tccutil`, and never edits t
 | --- | --- |
 | `DEN_MACOS_DEFAULTS` | Dock, key repeat, Finder and dark mode settings |
 | `DEN_TOUCHID_SUDO` | Touch ID for sudo |
-| `DEN_REX` | the Rex app, its skill, Rex Agent Restore |
+| `DEN_REX` | the Rex app, its skill, Rex Agent Restore, VM Rex config and upgrades |
 | `DEN_AGENTS` | the agent CLIs: a list (`opencode claude cortex`), or `0` to turn the phase off |
 | `DEN_OPENCODE_WEB` | the OpenCode web UI on the tailnet |
 | `DEN_VM` | the agent VM and its login agent |
 | `DEN_BROWSE_TUNNEL` | VM agents driving the Mac browser |
+| `DEN_NIGHTLY` | the 04:00 nightly update agent (macOS LaunchAgent / EC2 systemd timer; `0` disables it) |
 
 To fork it: change `GIT_NAME`, `GIT_EMAIL`, `OP_VAULT`, the repo URLs and the toggles, create your own `den` Document, then run the one-liner with `REPO_URL` pointing at your fork.
 
@@ -210,6 +285,7 @@ Import checks every path in the archive, takes a snapshot of what it replaces, e
 - **`den doctor` shows host drift.** Something was installed outside the Brewfiles. Add it to the right Brewfile, or remove it with `den clean --host-drift`.
 - **Certificate or proxy errors.** Corporate TLS inspection (Cisco Umbrella, Secure Access, GSA). Drop the CA bundle at `~/.config/corporate-ca-bundle.pem`; the shell exports it to Node, Python, curl, git and the AWS SDKs.
 - **The VM is not coming back.** `den vm status`, then `den vm logs`. `den vm rebuild` starts over, and it asks you to type the VM name first.
+- **Typing in a VM Rex tab lags.** Run `bash vm/lag-probe.sh` on the Mac. It times each hop a keystroke crosses (SSH, the Rex API call, wakeup lag and CPU pressure in the guest) and changes nothing. In the VM, lag comes from agent load: at load 30 on 12 vCPUs (40-50% CPU pressure) a woken task waited up to 66 ms; at normal load, 3 ms. If the guest line is the slow one, close idle agents (`burn`) or give the VM more CPUs (`VM_CPUS` in `~/.config/den/local.env`). Do not cap the agents with a cgroup instead: an interleaved A/B (2026-12-14, 24 busy loops, CPU pressure ~55%) showed no p99 gain, and a CPUQuota made the worst wakeup worse (7.5 to 13.1 ms) through throttling bursts. When the `den-ec2` SSH alias exists, it also measures keystroke echo (`echo lima`, `echo ec2`), throughput (`thru lima`, `thru ec2`, and compressible text with and without `-C`), SSM TLS and TCP connect from the guest (`ssm`), and box wakeup and load (`ec2 box`). Read the two summary lines to split the path: compare `Lima hop` against `SSM + AWS + jump host` for keystroke lag, and compare `thru ec2` against `text` and `with -C` to see if SSM throughput throttles full-screen redraws.
 
 ## Working on den
 

@@ -84,10 +84,16 @@ Toggles (all default as shown in `config.env`):
 | `DEN_MACOS_DEFAULTS=1` | macos-defaults |
 | `DEN_TOUCHID_SUDO=1` | sudo-touchid |
 | `DEN_AGENTS="opencode claude cortex"` | which agent CLIs install |
-| `DEN_REX=1` | rex, rex-restore |
+| `DEN_REX=1` | rex, rex-restore, rex-config |
 | `DEN_OPENCODE_WEB=1` | opencode-web |
 | `DEN_VM=1` | vm, vm-mcp, vm-harness, vm-backup (and the vm-up login agent) |
+| `DEN_PARALLEL=1` | run the VM phases (`--lane vm`) in one background lane during `den up` |
 | `DEN_BROWSE_TUNNEL=1` | browse relay + tunnel in vm-up |
+| `DEN_NIGHTLY=1` | `nightly` phase: installs `~/Library/LaunchAgents/io.mac-bootstrap.nightly.plist` on macOS, or `~/.config/systemd/user/den-nightly.{service,timer}` on EC2 Linux (04:00 `den nightly`); `0` disables and removes them |
+| `DEN_NIGHTLY_TZ=""` | optional IANA timezone for the Linux `den-nightly.timer` `OnCalendar` line (empty = host time; set per machine in `~/.config/den/local.env`; validated with `systemd-analyze calendar`) |
+| `DEN_NIGHTLY_LOCAL=0` | set `1` to allow `den nightly` and the `nightly` systemd timer on a non-EC2 Linux host (Lima guests stay driven by the Mac when unset) |
+
+Runtime env: `DEN_BREW_UPGRADE=1` makes `lib/phases/20-packages.sh` run `brew update` and `brew bundle --upgrade` instead of `--no-upgrade`, and `lib/phases/70-vm.sh` passes it into the guest `den up`. Set by `den nightly`.
 
 ### Phase registry
 
@@ -99,12 +105,16 @@ den_phase rex-restore \
   --about "Resume Claude Code and Cursor chats after a Rex restart" \
   --os macos|linux|any \
   --toggle DEN_REX \
-  --needs "brew rex-app"
+  --needs "brew rex-app" \
+  --lane vm \
+  --after secrets
 phase_rex_restore() { ...; }
 ```
 
 `den_phase` appends to the ordered registry. Names are lowercase with `-`;
-the function is `phase_` plus the name with `-` → `_`.
+the function is `phase_` plus the name with `-` → `_`. `--lane <name>` and
+`--after <phase>` are optional: phases in `--lane vm` run together in one
+background job when `DEN_PARALLEL=1`.
 
 ### Needs
 
@@ -142,6 +152,32 @@ For each registered phase in order:
    A phase may call `den_skip "reason" "fix"` (exit 0, status `skipped`) or
    `den_fail "reason" "fix"` (status `failed`). Any other nonzero exit →
    `failed` with reason `exited <code>` and fix `den up --only=<name>`.
+
+**Background lane (`--lane vm`, `DEN_PARALLEL=1`).** When `DEN_PARALLEL=1`,
+`--dry-run` is off, and at least one selected phase declares `--lane vm`:
+
+- **Ordering rule:** all selected `vm` lane phases run in registry order inside
+  one background job, started right after the `--after` phase of the lane's
+  first selected phase has finished (or been skipped/not selected). The
+  foreground writes `$DEN_RUNTIME/done/<phase>` after each non-lane phase (and
+  `_fg_done` when the foreground loop finishes); any later lane phase with its
+  own `--after <phase>` (e.g. `vm-harness --after harness`) waits for that
+  marker (bounded by `DEN_LANE_WAIT_TIMEOUT`, default 1800 s) before running.
+  A lane phase body may also call `den_lane_wait_for <phase>` mid-phase (no-op
+  outside a background lane; e.g. `vm` waits for `rex` before `vm_rex_server`).
+- **Output:** the lane redirects stdout/stderr to `$DEN_RUNTIME/lane-vm.log`
+  (no interleaving). The parent prints one `ui_info` line when the lane starts,
+  joins the lane PID after the foreground finishes, then prints the log before
+  `ui_summary`. Interrupts (`INT`/`TERM`/`HUP`) kill the lane's process tree.
+- **Results file:** inside the lane, `den_record` appends one tab-separated
+  line per phase (`phase`, `status`, `seconds`, `reason`, `fix`) to
+  `$DEN_RUNTIME/lane-vm.results` (with its own `DEN_PHASE_STATUS_FILE`). After
+  the join, the parent reads it and calls `den_record` in registry order so
+  `ui_summary`, `last-run.json`, and `den fix` see every phase once. Any
+  selected lane phase missing from the file (lane crashed) is recorded as
+  `failed` with reason `background lane exited` and fix `den up --only=<phase>`.
+- `DEN_PARALLEL=0`, `--dry-run`, or a run with no selected `--lane vm` phases
+  (including every non-macOS host) runs sequentially.
 
 ### State
 
@@ -200,6 +236,14 @@ escaping (`'` → `'\''`), mode 600, then `zsh -n`. It never replaces an
 existing file with an empty set: if the bundle has no `env`, it skips with a
 reason. The old file is kept as `<out>.bak` before replace.
 
+`den_render_secret_files <dir>` writes each `env` key as its own raw file
+(`<dir>/<KEY>`, no trailing newline, mode 600) in `<dir>` (mode 700), using
+`umask 077` and temp-file rename. `phase_secrets` renders
+`~/.config/opencode/.secrets` before `den_render_env` (which purges a local
+source file), and `vm_sync_keys` copies those files into the Lima VM, so
+OpenCode can read keys via `{file:...}` even when started without an
+interactive shell.
+
 ## CLI (bin/den)
 
 ```text
@@ -211,10 +255,12 @@ den phases              list phases: name, toggle, needs, about
 den setup               wizard: writes config.env values, then offers den up
 den secrets import <path> | status
 den vm up|down|shell|status|logs|rebuild|obsidian-sync
+den vm up|down|restart|shell|status ec2   opt-in EC2 workstation (lib/ec2.sh, docs/den/ec2.md)
 den vm backup|restore  one encrypted copy of the VM in a restic repo (OneDrive); manual, no schedule
 den clean [--dry-run] [--host-drift] [--yes]   safe: only registry/Brewfile items, snapshot, typed confirm (--host-drift never takes --yes)
 den sessions export|import <file>   safe import: snapshot, temp extract, verify, swap
 den update              git pull --ff-only, then den up
+den nightly             Mac / EC2 Linux: 04:00 unattended pull, DEN_BREW_UPGRADE=1 den up, idle-only Rex/VM/host restart, notify/log on failure
 den help [cmd] / den --version
 ```
 
@@ -252,9 +298,9 @@ host. Coding happens in the VM.
 
 | Installs on | What |
 | --- | --- |
-| **Both** | Claude Code, OpenCode, their config repos (`~/.claude`, `~/.config/opencode`), skills (`~/.agents/skills`), git, gh, chezmoi, zsh + Zim, starship, carapace, fzf, eza, bat, ripgrep, fd, jq, yq, neovim, gum, rex-agent-restore, uv, ffmpeg (Mac: for scribe only) |
-| **Mac only** | 1Password app + `op`, Rex.app, Lima, VS Code (+ Remote-SSH), browse relay, fonts, shellcheck, desktop apps (Jumpcut, Beyond Compare, KeepingYouAwake) |
-| **VM only** | mise and every toolchain it pins (go, node, pnpm, python, dotnet, opentofu, Playwright, ctx7), Docker Engine, kubectl, k9s, helm, awscli, snowflake-cli, pgcli, crane, tflint, pre-commit, gitleaks, repomix, doggo, PostgreSQL (latest major), redis, asdf, opentunnel, cortex, tgrep, Playwright + browser-use (uv), the Rex server |
+| **Both** | Claude Code, OpenCode, their config repos (`~/.claude`, `~/.config/opencode`), skills (`~/.agents/skills`), Claude Code marketplaces and enabled plugins from `~/.claude/settings.json`, git, gh (alias `co` = `pr checkout`), chezmoi, zsh + Zim, starship, carapace, fzf, eza, bat, ripgrep, fd, jq, yq, neovim, gum, rex-agent-restore, uv, ffmpeg (Mac: for scribe only) |
+| **Mac only** | 1Password app + `op`, Rex.app, Lima, VS Code (+ Remote-SSH), browse relay, fonts, shellcheck, desktop apps (Jumpcut, Beyond Compare, KeepingYouAwake), Session Manager plugin (cask) |
+| **VM only** | mise and every toolchain it pins (go, node, pnpm, python, dotnet, opentofu, Playwright, ctx7), Docker Engine, kubectl, k9s, helm, awscli, snowflake-cli, pgcli, crane, tflint, pre-commit, gitleaks, repomix, doggo, PostgreSQL (latest major), redis, asdf, opentunnel, cortex, tgrep, Playwright + browser-use (uv), Unity Gateway (`ug`, `ucode` via uv), Pants, Session Manager plugin, `oc-watchdog` and `vm-disk-cleanup`, the Rex server |
 | **Nowhere** | Zed, Ghostty, Claude desktop, Cursor CLI, pi, herdr, reverse-engineer-anything (REA) and Hopper, Copilot CLI, mas, Colima/docker/docker-compose on the Mac |
 
 Additions decided 2026-11-18:
@@ -324,6 +370,90 @@ The VM is the dev box: it gets every key in `den.json`, its own `gh` login
   So `uv` and `ffmpeg` also install on the Mac, for scribe only.
 - Passwordless sudo is a den-managed `/etc/sudoers.d/<user>` (checked with
   `visudo -cf`), not Lima's cloud-init file.
+
+## EC2 workstation provider (opt-in)
+
+The EC2 provider (`lib/ec2.sh`, `vm/ec2-*.sh`, `docs/den/ec2.md`) sits beside
+the Lima VM and changes no Lima default. Every command requires the literal
+`ec2` selector: `den vm up|down|restart|shell|status ec2`. The user manually
+provisions one private Ubuntu 24.04 ARM64 instance (example type
+`c9g.16xlarge`, 64 cores; 500 GiB encrypted gp3; IMDSv2 required; shutdown
+behavior `stop`). den never creates or terminates instances, never forwards an
+SSH agent and opens no public ports.
+
+- **Workstation providers:** `lib/workstation.sh` resolves named workstations
+  from `~/.config/den/workstations/<name>.env` (data only, never sourced) with
+  built-ins `local` (Lima) and `ec2`. Capabilities are explicit per provider
+  (`lima`: up/down/restart/shell/status/logs/rebuild/backup/restore/pair;
+  `ec2`: up/down/restart/replace/provision/snapshot/shell/status). `den vm list` lists
+  them; `den vm <verb> <name>` dispatches through `lib/providers/<provider>.sh`
+  and fails clearly when a provider lacks a verb. Existing `den vm` and
+  `den vm ... ec2` commands stay compatible. Contract:
+  [workstation.md](workstation.md), [ec2.md](ec2.md).
+- **Mac access mode:** `DEN_EC2_ACCESS=mac-ssm` in the Mac's 0600
+  `~/.config/den/link.env` runs AWS CLI calls on the Mac and lets `den desktop
+  up|down|status` own a user SSM tunnel on Mac `127.0.0.1:43226` to EC2 private
+  IP port 22. No Lima VM or `den link` is required; the `den-ec2` alias pins
+  `ProxyCommand` to `127.0.0.1:43226`. `DEN_EC2_ACCESS=broker` is reserved and
+  fails closed. Default unset/lima keeps the Lima SSM tunnel below.
+- **Link contract:** a separate `den link up|down|status` owns the SSM
+  listener `127.0.0.1:43222` in Lima and writes `~/.config/den/link.env` with
+  `DEN_AWS_PROFILE`, `DEN_AWS_REGION`, `DEN_EC2_IP`, `DEN_SSM_JUMP`,
+  `DEN_EC2_INSTANCE_ID`, `DEN_AWS_ACCOUNT_ID` (optional `DEN_EC2_NAME`,
+  default `den-ec2`). `lib/ec2.sh` reads the file as data, never sources it.
+- **Mac to AWS:** the Mac has no AWS CLI. AWS CLI calls run in the Lima guest
+  over `ssh lima-agent`. Before start/stop/status/replace den checks the
+  expected AWS account, region, instance, `Name` tag and private IP. `up`
+  starts the existing instance only when explicitly requested; `replace`
+  (explicit `den vm replace ec2 --yes`, after `--dry-run`) is the only path
+  that snapshots/stops/detaches the data volume, launches a replacement
+  instance in the same AZ and attaches the data volume. The old instance is
+  left stopped unless `--terminate-old` is explicitly given.
+- **Mac SSH alias:** `den-ec2` is preconfigured on the Mac with hostname
+  equal to `DEN_EC2_IP` and
+  `ProxyCommand ssh -W 127.0.0.1:43222 lima-agent`. `den vm shell ec2` runs
+  `ssh -o ForwardAgent=no den-ec2`.
+- **Opt-in guest setup:** `den vm up ec2 --provision` streams the checkout and
+  runs `vm/ec2-provision.sh`. It installs Docker Engine (best effort), the
+  `code .` inbox, the user `browse-relay.service` (when the browse CLI is
+  present) and the idle timer, and verifies EC2 identity. The home directory
+  lives on a separate encrypted ext4 EBS data volume mounted at `/home/ubuntu`
+  by UUID (`/home/acastro20.guest -> /home/ubuntu` compatibility symlink);
+  `vm/ec2-home-volume.sh` manages it and `vm/ec2-replace.sh` replaces the
+  disposable instance around it. It never writes
+  privilege policy rules such as `/etc/sudoers.d`, never installs kernel
+  packages, modules or zram, and never copies Mac keys, API keys, tokens, AWS
+  credentials or any raw credential file onto EC2. `--bridge` writes
+  `~/.local/state/rex-vm/ec2-bridge.enabled`; `vm/vm-up.sh` then runs opt-in
+  loops for the `code .` inbox (VS Code Remote-SSH to `den-ec2`) and the
+  paired browser local forward (`ssh -N -L
+  127.0.0.1:19988:127.0.0.1:19988 den-ec2`, with the Mac browse serve yielding
+  port 19988). No relay token or other raw
+  credential is copied; browser auth on EC2 is separate. With no marker,
+  `vm-up.sh` writes no EC2 state, makes no ssh call and logs nothing. Disable
+  removes the marker only; no process is killed from a recorded PID file.
+  Rex connects with `ssh://den-ec2`.
+- **Idle stop:** `vm/den-ec2-idle.timer` runs `vm/ec2-idle.sh run` on EC2
+  every 5 minutes, independently of Mac and Lima. It powers off only when the
+  host identity passes (opt-in marker, recorded instance-id equals live
+  IMDSv2 instance-id), no session, user job, container or non-exempt user dev
+  listener is active, and the current boot has been idle for at least 3600 s
+  (`NOW - LAST_BUSY >= 3600`). Only precise known idle infrastructure is
+  exempt: Harness `bun` on loopback port 4317, browser relay
+  `browse serve` or SSH relay `sshd`/`ssh` on loopback port 19988 (exact
+  process AND port AND loopback),
+  the exact code-bridge `tail -c +N -F "$HOME/.local/state/vm-open/requests"`
+  and its shell parent, and idle systemd/claude-rc/ob-sync/Rex processes. Any
+  other listener or process is busy; any bad input or uncertainty keeps.
+  Process arguments are never logged. The boot id is stored with last-busy: a
+  new boot resets last-busy to NOW and keeps, so a previous boot can never
+  trigger immediate poweroff; the first idle observation on a boot records NOW
+  and keeps. Identity and activity are checked again immediately before
+  poweroff. It never starts anything, never kills a session and has no
+  poweroff path outside the opted-in target. Dry check:
+  `/usr/local/lib/den/ec2-idle.sh check`. Rule entry:
+  `bash vm/ec2-idle.sh decide NOW LAST_BUSY ACTIVITY`; test:
+  `bash vm/ec2-idle.test.sh`. Parity limits and setup: `docs/den/ec2.md`.
 
 ## Exit codes
 

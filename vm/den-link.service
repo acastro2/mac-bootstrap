@@ -1,0 +1,13 @@
+[Unit]
+Description=den link service forwards: restricted key, pinned host key, loopback TCP only
+Wants=den-link-transport.service
+After=network-online.target den-link-transport.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/den-link/link.sh forward
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

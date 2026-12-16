@@ -1,0 +1,13 @@
+[Unit]
+Description=den link transport: SSM port forward to EC2 SSH on 127.0.0.1:43222
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/den-link/link.sh transport
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

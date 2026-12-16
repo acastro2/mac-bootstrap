@@ -9,7 +9,9 @@ den_phase vm \
   --about "The Linux dev box: Docker, every key, Obsidian sync, the Rex server" \
   --os macos \
   --toggle DEN_VM \
-  --needs "brew"
+  --needs "brew" \
+  --lane vm \
+  --after secrets
 
 phase_vm() {
   local vm=${AGENT_VM:-}
@@ -196,21 +198,49 @@ vm_create_or_resize() {
 }
 
 vm_sync_keys() {
-  local vm=$1 src="$HOME/.config/zsh/.api-keys.zsh"
+  local vm=$1 src="$HOME/.config/zsh/.api-keys.zsh" sdir="$HOME/.config/opencode/.secrets" f name has_files=0
   if [ ! -f "$src" ]; then
     ui_info "no ~/.config/zsh/.api-keys.zsh; nothing to sync"
+  else
+    # shellcheck disable=SC2016  # $HOME is the guest's, expanded there.
+    den_vm_to 20 limactl shell "$vm" -- bash -c 'mkdir -p "$HOME/.config/zsh" && chmod 700 "$HOME/.config/zsh"' ||
+      ui_warn "could not create ~/.config/zsh in $vm"
+    if den_vm_to 60 limactl copy "$src" "$vm:.config/zsh/.api-keys.zsh"; then
+      # shellcheck disable=SC2016
+      den_vm_to 20 limactl shell "$vm" -- bash -c 'chmod 600 "$HOME/.config/zsh/.api-keys.zsh"' ||
+        ui_warn "could not set mode 600 on the guest API keys"
+    else
+      ui_warn "could not copy the API keys into $vm"
+    fi
+  fi
+
+  if [ ! -d "$sdir" ]; then
+    ui_info "no ~/.config/opencode/.secrets; nothing to sync"
+    return 0
+  fi
+  for f in "$sdir"/*; do
+    [ -f "$f" ] || continue
+    has_files=1
+    break
+  done
+  if [ "$has_files" = 0 ]; then
+    ui_info "no files in ~/.config/opencode/.secrets; nothing to sync"
     return 0
   fi
   # shellcheck disable=SC2016  # $HOME is the guest's, expanded there.
-  den_vm_to 20 limactl shell "$vm" -- bash -c 'mkdir -p "$HOME/.config/zsh" && chmod 700 "$HOME/.config/zsh"' ||
-    ui_warn "could not create ~/.config/zsh in $vm"
-  if den_vm_to 60 limactl copy "$src" "$vm:.config/zsh/.api-keys.zsh"; then
-    # shellcheck disable=SC2016
-    den_vm_to 20 limactl shell "$vm" -- bash -c 'chmod 600 "$HOME/.config/zsh/.api-keys.zsh"' ||
-      ui_warn "could not set mode 600 on the guest API keys"
-  else
-    ui_warn "could not copy the API keys into $vm"
-  fi
+  den_vm_to 20 limactl shell "$vm" -- bash -c 'mkdir -p "$HOME/.config/opencode/.secrets" && chmod 700 "$HOME/.config/opencode/.secrets"' ||
+    ui_warn "could not create ~/.config/opencode/.secrets in $vm"
+  for f in "$sdir"/*; do
+    [ -f "$f" ] || continue
+    name=${f##*/}
+    if den_vm_to 60 limactl copy "$f" "$vm:.config/opencode/.secrets/$name"; then
+      # shellcheck disable=SC2016
+      den_vm_to 20 limactl shell "$vm" -- bash -c 'chmod 600 "$HOME/.config/opencode/.secrets/$1"' _ "$name" ||
+        ui_warn "could not set mode 600 on guest secret $name"
+    else
+      ui_warn "could not copy secret $name into $vm"
+    fi
+  done
 }
 
 vm_sync_relay_token() {
@@ -255,6 +285,7 @@ vm_guest_provision() {
     esac
     if ! den_vm_to 3600 limactl shell "$vm" -- env \
       "DEN_REPO_URL=${REPO_URL:-}" "DEN_GUEST_DIR=$gdir" "DEN_VM_NAME=$vm" "OBSIDIAN_VAULT=$vault" \
+      "DEN_BREW_UPGRADE=${DEN_BREW_UPGRADE:-}" \
       bash -s <"$script"; then
       ui_warn "${script##*/} failed in $vm"
     fi
@@ -320,6 +351,7 @@ vm_rex_server() {
     ui_info "rex server already running in $vm"
     return 0
   fi
+  den_lane_wait_for rex
   cli=$(den_vm_rex_cli) || cli=""
   if [ -z "$cli" ]; then
     ui_warn "Rex CLI not found; open Rex once, then run: den up --only=vm"

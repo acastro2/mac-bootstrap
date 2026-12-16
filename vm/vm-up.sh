@@ -10,12 +10,19 @@
 #                `limactl start` on a missing instance: Lima would create a
 #                default VM with the home folder mounted.
 #   browse relay 127.0.0.1:19988 answers on the Mac, else `browse serve` (PID
-#                tracked, one try a minute).
+#                tracked, one try a minute). When the EC2 bridge marker is
+#                enabled, the Mac relay yields to the EC2 local forward.
 #   tunnel       `rex -S vm forward new -R 19988...` in the foreground; every
 #                minute the relay is probed inside the guest too, and the
-#                script exits so launchd rebuilds a dead tunnel.
-#   heal         every 5 min: copy the API keys and relay token when their
-#                hash changed, then run guest-heal.sh in the guest.
+#                script exits so launchd rebuilds a dead tunnel. For EC2 the
+#                opt-in bridge runs `ssh -N -L 127.0.0.1:19988:127.0.0.1:19988
+#                den-ec2`, so the Mac browser reaches the EC2 browse relay.
+#   rex link     `rex -S vm events` watches the VM Rex connection; a drop wakes
+#                the watch loop within seconds, and reconnect runs a heal pass
+#                at once (60 s poll stays as a backstop).
+#   heal         every 5 min (and at once on Rex reconnect): copy the API keys
+#                and relay token when their hash changed, then run
+#                guest-heal.sh in the guest.
 #   code bridge  the guest appends an absolute path to a request file; this
 #                opens VS Code on the Mac at that folder over Remote-SSH,
 #                resuming at a persisted byte offset, one open per path per
@@ -25,13 +32,14 @@
 # Modes: (none) everything; --step one VM step; --heal one heal pass (its
 # exit code); --open-line PATH one bridge request.
 # Test seams: VM_UP_ONCE, VM_UP_WAIT, VM_UP_BOOTSTRAP, VM_UP_STATE_DIR, REX_CLI,
-#             VM_UP_SESSION_TIMEOUT, VM_UP_RECHECK_WAIT.
+#             VM_UP_SESSION_TIMEOUT, VM_UP_RECHECK_WAIT, VM_UP_EVENTS.
 set -u
 
 VM="${AGENT_VM:-agent}"
 PORT=19988
 WAIT="${VM_UP_WAIT:-300}"
 TUNNEL="${DEN_BROWSE_TUNNEL:-1}"
+EVENTS="${VM_UP_EVENTS:-1}"
 BRIDGE_LIMIT=5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEN_ROOT="$(cd "$HERE/.." && pwd)"
@@ -40,6 +48,8 @@ BOOTSTRAP="${VM_UP_BOOTSTRAP:-$DEN_ROOT/bin/den up}"
 BROWSE="$HOME/.local/bin/browse"
 REX_CLI="${REX_CLI:-$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex}"
 SSH_CFG="$HOME/.lima/$VM/ssh.config"
+EC2_SSH="${DEN_EC2_SSH_HOST:-den-ec2}"
+EC2_MARKER="$STATE/ec2-bridge.enabled"
 # launchd gives a bare PATH; Homebrew goes AFTER the caller's PATH so a
 # caller's (or a test's) commands win.
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
@@ -231,6 +241,12 @@ ensure_vm() {
 # ── Relay ────────────────────────────────────────────────────────────
 ensure_relay() {
   local pid now last
+  # With the EC2 bridge enabled, the EC2 browse relay owns Mac port 19988
+  # through `ssh -N -L`. Starting a local browse serve here would squat the
+  # port and block that tunnel.
+  if [ -f "$EC2_MARKER" ]; then
+    return 1
+  fi
   relay_up && return 0
   pid=$(state_get browse.pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -327,7 +343,7 @@ recent_opens() {
 
 # open_line PATH: the one thing the guest may ask the Mac to do.
 open_line() {
-  local p=${1:-} enc="" now last last_t last_p
+  local p=${1:-} alias=${2:-lima-$VM} enc="" now last last_t last_p
   if [ -z "$p" ]; then
     log "refused code request: empty path"
     return 1
@@ -368,12 +384,13 @@ open_line() {
   # </dev/null: code would otherwise inherit the request stream as stdin and
   # eat the requests behind this one. Backgrounded so a slow launch never
   # stalls the bridge; the caller waits for it.
-  code --folder-uri "vscode-remote://ssh-remote+lima-$VM$enc" </dev/null >/dev/null 2>&1 &
-  log "opened VS Code on $p"
+  code --folder-uri "vscode-remote://ssh-remote+$alias$enc" </dev/null >/dev/null 2>&1 &
+  log "opened VS Code on $p ($alias)"
 }
 
 open_bridge() {
-  local off line size
+  local off line size sleep_pid=""
+  trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
     if [ "$(vm_status)" = Running ] && [ -f "$SSH_CFG" ]; then
       if [ ! -f "$STATE/bridge.offset" ]; then
@@ -395,13 +412,422 @@ open_bridge() {
       done < <(ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
         -F "$SSH_CFG" "lima-$VM" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" 2>/dev/null)
     fi
-    sleep 10
+    sleep 10 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+}
+
+# ── EC2 bridge (opt-in marker: ~/.local/state/rex-vm/ec2-bridge.enabled) ──
+# The EC2 workstation is never started or managed here. When the marker
+# exists (den vm up ec2 --bridge), the Mac opens connections to EC2 over
+# `ssh den-ec2` (SSM tunnel in Lima): a local forward from Mac 19988 to the
+# EC2 browse relay for the paired browser and a code . request stream that
+# opens VS Code. It also runs ec2-port-mirror.sh, an event-driven port mirror
+# driven by Rex ports_changed events: EC2 dev ports 1024-9999 are forwarded to
+# the Mac, skipping 19988 and any port with a busy local listener. No agent
+# forwarding, no public ports, no credential files copied. With no marker this
+# loop only tests for the file every 10 s and writes nothing.
+ec2_watch_loop() {
+  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line
+  trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${marker_pid:-}" ] && kill "$marker_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
+  rm -f "$fifo"
+  mkfifo "$fifo" 2>/dev/null || { log "ec2: mkfifo failed"; return 1; }
+  while [ -f "$EC2_MARKER" ]; do
+    if [ ! -f "$STATE/ec2-bridge.offset" ]; then
+      # shellcheck disable=SC2016  # expanded in the EC2 guest.
+      size=$(to_run 15 ssh -o BatchMode=yes -o ConnectTimeout=8 -o ForwardAgent=no "$EC2_SSH" \
+        'stat -c %s "$HOME/.local/state/vm-open/requests" 2>/dev/null || echo 0' 2>/dev/null |
+        tr -d '\r' | head -n 1) || size=0
+      case ${size:-} in ''|*[!0-9]*) size=0 ;; esac
+      state_set ec2-bridge.offset "$size"
+    fi
+    off=$(state_get ec2-bridge.offset)
+    case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    # shellcheck disable=SC2016  # expanded in the EC2 guest.
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+      -o ForwardAgent=no "$EC2_SSH" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" \
+      >"$fifo" 2>/dev/null &
+    ssh_pid=$!
+    exec 3<"$fifo"
+    # Blocking read keeps a request split by a stall whole; Bash 3.2's -t
+    # discards the prefix. A sleeping child ends that read when the marker
+    # goes away, so opt-out does not hang or leave children behind.
+    (
+      sp=""
+      trap 'kill "${sp:-}" 2>/dev/null || true; exit 0' TERM INT
+      while [ -f "$EC2_MARKER" ]; do
+        sleep 1 &
+        sp=$!
+        wait "$sp" 2>/dev/null || true
+        sp=""
+      done
+      kill "$ssh_pid" 2>/dev/null || true
+    ) &
+    marker_pid=$!
+    while IFS= read -r line <&3; do
+      [ -f "$EC2_MARKER" ] || break
+      [ -n "$line" ] || continue
+      open_line "$line" "$EC2_SSH" || true
+      off=$((off + $(printf '%s' "$line" | wc -c | tr -d ' ') + 1))
+      state_set ec2-bridge.offset "$off"
+    done
+    kill "$marker_pid" 2>/dev/null || true
+    wait "$marker_pid" 2>/dev/null || true
+    marker_pid=""
+    exec 3<&-
+    kill "$ssh_pid" 2>/dev/null || true
+    wait "$ssh_pid" 2>/dev/null || true
+    ssh_pid=""
+    [ -f "$EC2_MARKER" ] || break
+    sleep 5 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+  rm -f "$fifo"
+}
+
+# The local forward needs Mac loopback port 19988 free. A `browse serve`
+# started by browse mcp or an earlier vm-up run may hold it. Kill only a
+# process owned by this user whose command is `browse serve`; an unrelated
+# listener is left alone and the SSH forward fails closed with
+# ExitOnForwardFailure.
+ec2_release_local_relay() {
+  local pids pid cmd killed=0
+  pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)
+  for pid in $pids; do
+    cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || continue
+    case $cmd in
+      *"browse serve"*)
+        kill "$pid" 2>/dev/null || true
+        killed=1
+        ;;
+    esac
+  done
+  pid=$(state_get browse.pid)
+  case ${pid:-} in
+    ''|*[!0-9]*) ;;
+    *)
+      if kill -0 "$pid" 2>/dev/null; then
+        cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || cmd=""
+        case $cmd in
+          *"browse serve"*)
+            kill "$pid" 2>/dev/null || true
+            killed=1
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ "$killed" = 1 ]; then
+    sleep 1
+  fi
+}
+
+# Read KEY from the Mac link.env as data (never sourced): vm-up runs under
+# launchd, so env vars are usually unset. The last matching line wins.
+den_link_env_get() {
+  local file="${DEN_EC2_LINK_ENV:-$HOME/.config/den/link.env}"
+  local line key val found=""
+  if [ -r "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=${line%$'\r'}
+      line=${line#"${line%%[![:space:]]*}"}
+      case $line in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
+      key=${line%%=*}
+      [ "$key" = "$1" ] || continue
+      val=${line#*=}
+      case $val in
+        \"*\") val=${val#\"}; val=${val%\"} ;;
+        \'*\') val=${val#\'}; val=${val%\'} ;;
+      esac
+      found=$val
+    done <"$file"
+  fi
+  printf '%s' "$found"
+}
+
+ec2_access_mode() {
+  local mode
+  if [ -n "${DEN_EC2_ACCESS:-}" ]; then
+    printf '%s' "$DEN_EC2_ACCESS"
+    return 0
+  fi
+  mode=$(den_link_env_get DEN_EC2_ACCESS)
+  printf '%s' "${mode:-lima}"
+}
+
+ec2_sso_profile() {
+  if [ -n "${DEN_AWS_PROFILE:-}" ]; then
+    printf '%s' "$DEN_AWS_PROFILE"
+  else
+    den_link_env_get DEN_AWS_PROFILE
+  fi
+}
+
+# ControlPath=none so a stale multiplex master cannot fake success or hang.
+ec2_probe() {
+  to_run 15 ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no -o ControlPath=none \
+    "$EC2_SSH" true >/dev/null 2>&1
+}
+
+# True when the profile's AWS calls fail because the SSO token expired.
+ec2_sso_expired() {
+  local out="" rc=0
+  out=$(to_run 20 aws sts get-caller-identity --profile "$1" 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] && return 1
+  printf '%s' "$out" | grep -qiE 'Token has expired|Error loading SSO Token|SSO session|refresh failed'
+}
+
+# Resolve bun without relying on the launchd PATH.
+ec2_sso_bun() {
+  local c bun
+  if [ -n "${DEN_BUN:-}" ]; then
+    printf '%s' "$DEN_BUN"
+    return 0
+  fi
+  if c=$(command -v bun 2>/dev/null) && [ -n "$c" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  c="$HOME/.local/share/mise/shims/bun"
+  if [ -x "$c" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  c=""
+  for bun in "$HOME"/.local/share/mise/installs/bun/*/bin/bun; do
+    if [ -x "$bun" ]; then c=$bun; fi
+  done
+  if [ -n "$c" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  return 1
+}
+
+# One SSO login attempt. Sets EC2_SSO_RENEW_MSG; returns 0 ok, 1 failed, 2 unavailable.
+ec2_sso_renew() {
+  local profile="$1" script bun rc=0
+  script="${DEN_SSO_LOGIN:-$HOME/.agents/skills/aws-sso-login/scripts/login.ts}"
+  bun=$(ec2_sso_bun) || bun=""
+  if [ -z "$bun" ] || [ ! -x "$bun" ]; then
+    EC2_SSO_RENEW_MSG="bun missing"
+    return 2
+  fi
+  if [ ! -f "$script" ]; then
+    EC2_SSO_RENEW_MSG="login script missing: $script"
+    return 2
+  fi
+  to_run 200 "$bun" "$script" --profile "$profile" --timeout 180 >>"$STATE/ec2-bridge.log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$rc" -eq 124 ]; then
+    EC2_SSO_RENEW_MSG="timeout"
+  else
+    EC2_SSO_RENEW_MSG="exit $rc"
+  fi
+  return 1
+}
+
+ec2_notify_renew() {
+  to_run 10 osascript -e 'display notification "AWS SSO expired. Run: aws sso login, then den desktop up." with title "Den EC2"' >/dev/null 2>&1 || true
+}
+
+ec2_bridge_loop() {
+  local tunnel_pid="" watch_pid="" ports_pid="" sleep_pid="" tunnel_next=0 ports_next=0 now was_enabled=0
+  local probe_fail=0 probe_next=0 heal_next=0 rc=0 profile=""
+  local renew_next=0 renew_notified=0
+  local ports_host="${DEN_EC2_REX_HOST:-$EC2_SSH}"
+  trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; if [ -n "${ports_pid:-}" ]; then kill "$ports_pid" 2>/dev/null || true; wait "$ports_pid" 2>/dev/null || true; fi; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
+  while :; do
+    if [ -f "$EC2_MARKER" ]; then
+      was_enabled=1
+      now=$(date +%s)
+      if [ -z "$tunnel_pid" ] || ! kill -0 "$tunnel_pid" 2>/dev/null; then
+        tunnel_pid=""
+        if [ "$now" -ge "$tunnel_next" ]; then
+          ec2_release_local_relay
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o ForwardAgent=no -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none -N \
+            -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$EC2_SSH" \
+            >>"$STATE/ec2-bridge.log" 2>&1 &
+          tunnel_pid=$!
+          log "ec2: browse local forward requested (Mac 127.0.0.1:$PORT -> EC2 127.0.0.1:$PORT via $EC2_SSH)"
+          tunnel_next=$((now + 60))
+        fi
+      fi
+      if [ "$(ec2_access_mode)" = mac-ssm ] && [ "$now" -ge "$probe_next" ]; then
+        probe_next=$((now + 60))
+        if ec2_probe; then
+          probe_fail=0
+          renew_next=0
+          renew_notified=0
+        else
+          probe_fail=$((probe_fail + 1))
+          if [ "$probe_fail" -ge 2 ] && [ "$now" -ge "$heal_next" ]; then
+            rc=0
+            to_run 120 "$DEN_ROOT/bin/den" desktop up >>"$STATE/ec2-bridge.log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              log "ec2: tunnel heal: ok"
+              probe_fail=0
+              heal_next=0
+              renew_next=0
+              renew_notified=0
+              if [ -n "$tunnel_pid" ]; then
+                kill "$tunnel_pid" 2>/dev/null || true
+                wait "$tunnel_pid" 2>/dev/null || true
+                tunnel_pid=""
+              fi
+              tunnel_next=0
+            else
+              log "ec2: tunnel heal: failed (exit $rc)"
+              heal_next=$(( $(date +%s) + 300 ))
+              profile=$(ec2_sso_profile)
+              if [ -n "$profile" ] && [ "$now" -ge "$renew_next" ] && ec2_sso_expired "$profile"; then
+                ec2_sso_renew "$profile"
+                rc=$?
+                if [ "$rc" -eq 0 ]; then
+                  log "ec2: sso renew: ok"
+                  heal_next=0
+                  probe_next=0
+                  renew_next=0
+                  renew_notified=0
+                else
+                  if [ "$rc" -eq 2 ]; then
+                    log "ec2: sso renew: unavailable ($EC2_SSO_RENEW_MSG)"
+                  else
+                    log "ec2: sso renew: failed ($EC2_SSO_RENEW_MSG)"
+                  fi
+                  renew_next=$(( $(date +%s) + 3600 ))
+                  if [ "$renew_notified" = 0 ]; then
+                    renew_notified=1
+                    ec2_notify_renew
+                  fi
+                fi
+              fi
+            fi
+          fi
+        fi
+      fi
+      if [ -z "$watch_pid" ] || ! kill -0 "$watch_pid" 2>/dev/null; then
+        ec2_watch_loop &
+        watch_pid=$!
+      fi
+      if [ -n "$ports_pid" ] && ! kill -0 "$ports_pid" 2>/dev/null; then
+        wait "$ports_pid" 2>/dev/null || true
+        ports_pid=""
+        ports_next=$((now + 60))
+        log "ec2: port mirror exited; restart no sooner than 60s"
+      fi
+      if [ -z "$ports_pid" ] && [ "$now" -ge "$ports_next" ]; then
+        if [ ! -x "$HERE/ec2-port-mirror.sh" ] || [ ! -x "$REX_CLI" ] || ! command -v jq >/dev/null 2>&1; then
+          if [ "$(state_get ec2-ports.warned)" != 1 ]; then
+            log "ec2: port mirror not started: jq, REX_CLI, or ec2-port-mirror.sh missing"
+            state_set ec2-ports.warned 1
+          fi
+        else
+          DEN_EC2_REX_HOST="$ports_host" EC2_SSH="$EC2_SSH" \
+            VM_UP_STATE_DIR="$STATE" REX_CLI="$REX_CLI" \
+            "$HERE/ec2-port-mirror.sh" </dev/null >>"$STATE/ec2-port-mirror.log" 2>&1 &
+          ports_pid=$!
+          ports_next=$((now + 60))
+          log "ec2: port mirror started"
+        fi
+      fi
+    elif [ "$was_enabled" = 1 ]; then
+      was_enabled=0
+      if [ -n "$watch_pid" ]; then
+        kill "$watch_pid" 2>/dev/null || true
+        wait "$watch_pid" 2>/dev/null || true
+        watch_pid=""
+      fi
+      if [ -n "$tunnel_pid" ]; then
+        kill "$tunnel_pid" 2>/dev/null || true
+        wait "$tunnel_pid" 2>/dev/null || true
+        tunnel_pid=""
+        log "ec2: bridge stopped"
+      fi
+      if [ -n "$ports_pid" ]; then
+        kill "$ports_pid" 2>/dev/null || true
+        wait "$ports_pid" 2>/dev/null || true
+        ports_pid=""
+        log "ec2: port mirror stopped"
+      fi
+      tunnel_next=0
+      ports_next=0
+      probe_fail=0
+      heal_next=0
+      renew_next=0
+      renew_notified=0
+      state_set ec2-ports.warned ""
+    fi
+    sleep 10 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
   done
 }
 
 # ── Loops ────────────────────────────────────────────────────────────
+wake_watch() {
+  local pid=${1:-}
+  [ -n "$pid" ] || pid=$(state_get watch.pid)
+  [ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null || true
+}
+
+watch_events() {
+  local watch_pid=${1:-} backoff=5 sleep_for=5 events_pid="" sleep_pid="" prev=""
+  trap '[ -n "${events_pid:-}" ] && kill "$events_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; state_set events.pid ""; exit 0' TERM INT EXIT
+  while :; do
+    if to_run 15 "$REX_CLI" -S vm whoami --json >/dev/null 2>&1; then
+      prev=$(state_get rex-link)
+      state_set rex-link up
+      backoff=5
+      if [ "$prev" = down ]; then
+        log "rex link up"
+        state_set heal-now 1
+        wake_watch "$watch_pid"
+      fi
+      "$REX_CLI" -S vm events --json >/dev/null 2>&1 &
+      events_pid=$!
+      state_set events.pid "$events_pid"
+      wait "$events_pid" 2>/dev/null || true
+      events_pid=""
+      state_set events.pid ""
+      if [ "$(state_get rex-link)" != down ]; then
+        log "rex link down"
+      fi
+      state_set rex-link down
+      wake_watch "$watch_pid"
+      sleep_for=5
+      backoff=10
+    else
+      if [ "$(state_get rex-link)" != down ]; then
+        log "rex link down"
+        state_set rex-link down
+        wake_watch "$watch_pid"
+      fi
+      sleep_for=$backoff
+      backoff=$((backoff * 2))
+      if [ "$backoff" -gt 60 ]; then
+        backoff=60
+      fi
+    fi
+    sleep "$sleep_for" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  done
+}
+
 watch_loop() {
-  local tick=0
+  local tick=0 sleep_pid="" do_heal=0
+  trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true' USR1
+  trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
     vm_step || true
     if [ "$TUNNEL" = 1 ]; then
@@ -416,11 +842,21 @@ watch_loop() {
         exit 1
       fi
     fi
-    if [ "$((tick % 5))" -eq 0 ]; then
+    do_heal=0
+    if [ -f "$STATE/heal-now" ]; then
+      rm -f "$STATE/heal-now" 2>/dev/null || true
+      do_heal=1
+    fi
+    if [ "$((tick % 5))" -eq 0 ] || [ "$do_heal" = 1 ]; then
       heal || true
     fi
     tick=$((tick + 1))
-    sleep 60
+    if [ ! -f "$STATE/heal-now" ]; then
+      sleep 60 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
+    fi
   done
 }
 
@@ -541,8 +977,16 @@ if [ -n "${VM_UP_ONCE:-}" ]; then
   if [ "$TUNNEL" = 1 ]; then
     ensure_relay || true
     if [ -x "$REX_CLI" ]; then
-      tunnel_session && tunnel_reap &&
-        "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT"
+      if tunnel_session && tunnel_reap; then
+        FORWARD_PID=
+        trap '[ -n "${FORWARD_PID:-}" ] && kill "$FORWARD_PID" 2>/dev/null || true' EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT" &
+        FORWARD_PID=$!
+        wait "$FORWARD_PID" 2>/dev/null || true
+        FORWARD_PID=
+      fi
     else
       log "Rex CLI not found at $REX_CLI; the tunnel is not up"
     fi
@@ -550,10 +994,30 @@ if [ -n "${VM_UP_ONCE:-}" ]; then
   exit 0
 fi
 
+FORWARD_PID=
+cleanup() {
+  local pids epid
+  [ -n "${FORWARD_PID:-}" ] && kill "$FORWARD_PID" 2>/dev/null || true
+  epid=$(state_get events.pid)
+  [ -n "$epid" ] && kill "$epid" 2>/dev/null || true
+  pids=$(jobs -p)
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086  # one PID per word on purpose.
+    kill $pids 2>/dev/null || true
+  fi
+}
+
 watch_loop &
+WATCH_PID=$!
+state_set watch.pid "$WATCH_PID"
 open_bridge &
-# shellcheck disable=SC2046  # one PID per word on purpose.
-trap 'kill $(jobs -p) 2>/dev/null' EXIT
+ec2_bridge_loop &
+if [ "$EVENTS" = 1 ] && [ -x "$REX_CLI" ]; then
+  watch_events "$WATCH_PID" &
+fi
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 if [ "$TUNNEL" = 1 ]; then
   if [ ! -x "$REX_CLI" ]; then
     log "Rex CLI not found at $REX_CLI; exiting so launchd retries after Rex is installed"
@@ -561,7 +1025,10 @@ if [ "$TUNNEL" = 1 ]; then
   fi
   log "tunnel: vm 127.0.0.1:$PORT -> Mac 127.0.0.1:$PORT"
   if tunnel_session && tunnel_reap; then
-    "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT"
+    "$REX_CLI" -S vm forward new --session "$TUNNEL_SID" -R "127.0.0.1:$PORT:127.0.0.1:$PORT" &
+    FORWARD_PID=$!
+    wait "$FORWARD_PID" 2>/dev/null || true
+    FORWARD_PID=
   fi
   log "forward exited"
 else

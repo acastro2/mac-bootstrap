@@ -66,14 +66,21 @@ phase_packages() {
     brewfile=$filtered
   fi
 
-  # --no-upgrade maps the machine to an installed set; upgrades stay explicit.
+  # --no-upgrade maps the machine to an installed set; upgrades stay explicit
+  # unless DEN_BREW_UPGRADE=1 (used by `den nightly`).
   # </dev/null keeps brew from reading the loop's stdin.
-  ui_step "brew bundle --file=$label --no-upgrade"
+  local bundle_flag="--no-upgrade"
+  if [ "${DEN_BREW_UPGRADE:-0}" = 1 ]; then
+    ui_step "brew update"
+    brew update </dev/null || ui_warn "brew update failed; continuing"
+    bundle_flag="--upgrade"
+  fi
+  ui_step "brew bundle --file=$label $bundle_flag"
   # One retry: on a fresh host, formulae from a just-tapped tap can fail inside
   # the first bundle and then install cleanly (seen on a new VM with
   # opentunnel and rex-agent-restore). The second pass only does what is left.
-  if ! brew bundle --file="$brewfile" --no-upgrade </dev/null &&
-    ! { ui_step "brew bundle again (the first pass had failures)"; brew bundle --file="$brewfile" --no-upgrade </dev/null; }; then
+  if ! brew bundle --file="$brewfile" "$bundle_flag" </dev/null &&
+    ! { ui_step "brew bundle again (the first pass had failures)"; brew bundle --file="$brewfile" "$bundle_flag" </dev/null; }; then
     [ -z "$filtered" ] || rm -f "$filtered"
     den_fail "brew bundle had failures" \
       "fix the failing line in $label, then run den up --only=packages"

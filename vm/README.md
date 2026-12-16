@@ -20,6 +20,7 @@ throws the whole box away and builds a new one.
 | --- | --- | --- |
 | Code | VM-owned clones in `~/code`, pushed and pulled through GitHub | The Mac never runs a file the VM wrote |
 | SSH keys | **Not forwarded** (`ssh.forwardAgent: false`) | The guest has its own `gh` login, so it never borrows the Mac's 1Password agent |
+| SSH transport | Lima host agent proxies local SSH to guest `vsock::22` (`/etc/systemd/system/ssh.socket.d/vsock.conf`, TCP 22 kept) | Transport only: same `sshd`, same auth, host→guest direction unchanged. Faster than gvisor/GRPC (Lima benchmark: 6.32 Gbits/sec SSH w/ vsock vs 5.37 GRPC vs 4.06 SSH w/o vsock). Opt out: `LIMA_SSH_OVER_VSOCK=false` on the Mac, or delete `/etc/systemd/system/ssh.socket.d/vsock.conf` in the guest and run `den vm restart` |
 | API keys | `limactl copy` of `~/.config/zsh/.api-keys.zsh`, mode 600 | `op` stays on the Mac; every key still reaches the dev box, on purpose |
 | Browse relay | `rex forward -R 127.0.0.1:19988` plus the relay token, mode 600 | VM agents drive the Mac browser; the relay port is not mirrored back (Lima `portForwards` ignores it) |
 | Superlogical MCP | The URL from the den bundle, piped on stdin by the `vm-mcp` phase into `claude mcp add` in the guest | The VM's Claude Code gets the same MCP. The URL rides argv in the guest for about a second ([contract rule 5](../docs/den/CONTRACT.md)) |
@@ -72,8 +73,14 @@ prompt, and then stops every Docker container.
   them to finish, up to 60 s, then reports any still running. It never sends
   them STOP, TERM or KILL, so state locks release cleanly.
 - `bash vm/burn.test.sh` checks the classifier against a fixture process tree.
-- `burn -n` is a dry run: it lists the kill set and touches nothing.
+- `burn -n` is a dry run: it lists the kill set, prints the idle agent report (`would close`), and prints the disk cleanup report without touching anything.
 - `burn -n` (and `burn`) print the kill list as a table with CPU now (1 s sample), RSS and age, grouped by owning agent (subtotal per group, real program names, colored on a terminal). The last column is the command to kill that one row by hand (`kill -INT` for tofu).
+- **Idle agent TUI sessions** (`burn` and `burn -n`, after the kill table and before containers): lists `claude` and `opencode` TUIs with a tty older than `BURN_IDLE_HOURS` (default `24`), excluding `opencode serve`, `--print`/`-p`, burn's ancestors, and burn's own tty. A session is closed only when all three checks pass: its last activity is older than `BURN_IDLE_HOURS` (for `opencode -s`/`--session`, max `time_updated` of the session, its messages, and child sessions in `~/.local/share/opencode/opencode.db`; for `claude`, newest `*.jsonl` mtime under `~/.claude/projects/<cwd-slug>/`; sessions without a session id, transcript, or readable DB are always kept), CPU now is under 1%, and it has no running tool call (no shell descendant, and no descendant started more than `BURN_MCP_GRACE` seconds after the agent, default `300`, so MCP servers launched with the agent stay allowed). Live `burn` sends `SIGTERM` only (waits up to 5 s, never `STOP` or `KILL`) so the agent saves state; resume any closed session with its `RESUME` command (`opencode -s <id>`, `cd <cwd> && opencode -c`, or `claude --resume`).
+- `burn --disk` runs disk cleanup only (`burn --disk -n` for a dry run; `burn` also runs it after stopping containers). It deletes old Claude Code binaries in `~/.local/share/claude/versions` (keeping the newest and any in use), plus files and empty directories older than 7 days (`BURN_DAYS`, default `7`) under `~/.cache/claude-cli-nodejs/*/mcp-logs-*`, `~/.local/share/opencode/{shell,tool-output,log}`, `~/.claude/{debug,shell-snapshots,paste-cache}`, `/tmp/claude-$(id -u)`, and `/tmp/opencode`.
+- **Docker prune** (in `burn --disk` and `burn`): live runs `docker builder prune -a -f` and `docker image prune -a -f`; `-n` reports reclaimable Images and Build Cache from `docker system df`. It never prunes volumes and never runs `docker system prune`.
+- **Journal vacuum** (in `burn --disk` and `burn`): live runs `journalctl --user --vacuum-time=${BURN_DAYS}d` (default `7`); `-n` reports `journalctl --user --disk-usage`.
+- **Disk cleanup never touches** session transcripts (`~/.claude/projects`), `opencode.db*`, the OpenCode plugin cache (`~/.cache/opencode`), symlinks, or any file held open by a process.
+- Swap in this VM is zram (compressed RAM), so disk cleanup frees disk space, not swap.
 - Agents may start their jobs again. Find the agent that loops and stop it.
 
 ### Rex server guard
@@ -202,12 +209,12 @@ On a new Mac:
 
 | What | How often | Fix |
 | --- | --- | --- |
-| VM running | 60 s | Starts a stopped VM once per backoff window (10 s → 1 m → 10 m → 1 h) |
+| VM stops or the Rex link drops | seconds (Rex event stream; 60 s backstop) | Noticed within seconds (Rex event stream), starts a stopped VM once per backoff window (10 s → 1 m → 10 m → 1 h), and heal runs at once on reconnect; 60 s poll stays as a backstop |
 | VM missing | 60 s | Rebuilds with the vm phase, at most once an hour |
 | Mac browse relay | 60 s | `browse serve` when 127.0.0.1:19988 does not answer; PID tracked, one try a minute |
 | Tunnel VM → relay | 60 s | Probes the relay **inside** the guest; if the Mac answers and the guest does not, exits so launchd rebuilds the tunnel |
-| API keys, relay token | 5 min | Copied in (mode 600) when the sha256 changed |
-| browse link, docker, rex, obsidian-sync, claude-rc | 5 min | `vm/guest-heal.sh`, piped into the guest |
+| API keys, relay token | 5 min (and on reconnect) | Copied in (mode 600) when the sha256 changed |
+| browse link, docker, rex, obsidian-sync, claude-rc, ssh vsock drop-in | 5 min (and on reconnect) | `vm/guest-heal.sh`, piped into the guest |
 | `code` in the VM | instant | Opens VS Code on the Mac over Remote-SSH |
 
 Every `limactl shell` and `copy` is bounded with a timeout. State (backoff

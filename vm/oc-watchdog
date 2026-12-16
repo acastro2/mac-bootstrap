@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+# Logs how long the shared OpenCode server takes to answer /api/info.
+# Why: TUIs kill the server after 3 probes miss a hard-coded 2000 ms timeout
+# (opencode 2.5.1 service.ensure). This log shows how close we get to that line.
+# Output: ~/.local/state/opencode/watchdog.log (TSV: time, pid, ms, status, load1).
+import base64, json, os, time, urllib.request
+
+STATE = os.path.expanduser("~/.local/state/opencode/service.json")
+LOG = os.path.expanduser("~/.local/state/opencode/watchdog.log")
+INTERVAL = 10
+
+while True:
+    pid, ms, status = "-", "-", "no-service"
+    try:
+        s = json.load(open(STATE))
+        s = s.get("service", s)
+        pid = s.get("pid", "-")
+        url = s["url"].replace("0.0.0.0", "127.0.0.1") + "/api/info"
+        req = urllib.request.Request(url)
+        if s.get("password"):
+            tok = base64.b64encode(f"opencode:{s['password']}".encode()).decode()
+            req.add_header("Authorization", f"Basic {tok}")
+        t = time.monotonic()
+        try:
+            # 15 s, not 2 s: we want the real latency, not only pass/fail.
+            with urllib.request.urlopen(req, timeout=15) as r:
+                status = str(r.status)
+        except urllib.error.HTTPError as e:
+            status = str(e.code)
+        except Exception as e:
+            status = type(e).__name__
+        ms = str(int((time.monotonic() - t) * 1000))
+    except Exception as e:
+        status = f"state:{type(e).__name__}"
+    load1 = open("/proc/loadavg").read().split()[0]
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')}\t{pid}\t{ms}\t{status}\t{load1}\n")
+    time.sleep(INTERVAL)

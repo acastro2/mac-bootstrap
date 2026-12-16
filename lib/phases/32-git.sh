@@ -39,6 +39,7 @@ den_git_identity() {
 # active gh account. Needs useHttpPath so git passes the repo path to the match.
 den_git_acastro2_helper() {
   local key="credential.https://github.com/acastro2.helper"
+  # shellcheck disable=SC2016  # git runs this helper later; $1 and $( ) expand there, not here.
   local helper='!f(){ test "$1" = get && echo username=acastro2 && echo "password=$(gh auth token --user acastro2)"; }; f'
   if ! gh auth token --user acastro2 >/dev/null 2>&1; then
     ui_info "gh has no acastro2 login; skipping the acastro2 push helper"
@@ -48,10 +49,27 @@ den_git_acastro2_helper() {
     return 0
   fi
   git config --global --unset-all "$key" 2>/dev/null || true
-  git config --global "$key" "" && git config --global --add "$key" "$helper" \
-    && git config --global credential.https://github.com.useHttpPath true \
-    || den_fail "could not set the acastro2 push helper" "git config --global --add $key '<helper>'"
+  if ! { git config --global "$key" "" &&
+    git config --global --add "$key" "$helper" &&
+    git config --global credential.https://github.com.useHttpPath true; }; then
+    den_fail "could not set the acastro2 push helper" "git config --global --add $key '<helper>'"
+  fi
   ui_step "git pushes to github.com/acastro2 use the acastro2 account"
+}
+
+# gh alias co -> pr checkout, when gh is available and the alias differs.
+den_git_gh_alias() {
+  if ! command -v gh >/dev/null 2>&1; then
+    return 0
+  fi
+  if gh alias list 2>/dev/null | grep -qE '^co:[[:space:]]*pr checkout$'; then
+    return 0
+  fi
+  if gh alias set co 'pr checkout' >/dev/null 2>&1; then
+    ui_step "gh alias co = pr checkout"
+  else
+    ui_warn "could not set gh alias co; run: gh alias set co 'pr checkout'"
+  fi
 }
 
 phase_git() {
@@ -62,6 +80,7 @@ phase_git() {
   den_git_default pull.rebase true
   den_git_default rerere.enabled true
   den_git_acastro2_helper
+  den_git_gh_alias
   if [ -z "${GIT_NAME:-}" ] && [ -z "${GIT_EMAIL:-}" ]; then
     ui_info "GIT_NAME and GIT_EMAIL are not set; keeping the current identity"
   else
