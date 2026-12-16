@@ -1,0 +1,14 @@
+#!/bin/sh
+# den-managed: ec2-code-shim — the den owns this file and repairs drift over ssh den-ec2
+# ask the Mac bridge to open this folder in VS Code over ssh den-ec2
+target=${1:-.}
+case $target in /*) ;; *) target="$(pwd)/$target" ;; esac
+if [ -d "$target" ]; then
+  target=$(cd "$target" 2>/dev/null && pwd) || exit 1
+else
+  dir=$(dirname "$target")
+  target=$(cd "$dir" 2>/dev/null && pwd) || exit 1
+fi
+mkdir -p "$HOME/.local/state/vm-open"
+printf '%s\n' "$target" >>"$HOME/.local/state/vm-open/requests"
+printf 'Requested %s in VS Code on the Mac\n' "$target"
