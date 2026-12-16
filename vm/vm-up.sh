@@ -526,31 +526,45 @@ ec2_release_local_relay() {
   fi
 }
 
-# Read DEN_EC2_ACCESS from the Mac link.env as data: vm-up runs under
-# launchd, so the env var is usually unset. An env var wins when set.
-ec2_access_mode() {
+# Read KEY from the Mac link.env as data (never sourced): vm-up runs under
+# launchd, so env vars are usually unset. The last matching line wins.
+den_link_env_get() {
   local file="${DEN_EC2_LINK_ENV:-$HOME/.config/den/link.env}"
-  local line key val mode=""
-  if [ -n "${DEN_EC2_ACCESS:-}" ]; then
-    printf '%s' "$DEN_EC2_ACCESS"
-    return 0
-  fi
+  local line key val found=""
   if [ -r "$file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       line=${line%$'\r'}
       line=${line#"${line%%[![:space:]]*}"}
       case $line in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
       key=${line%%=*}
-      [ "$key" = DEN_EC2_ACCESS ] || continue
+      [ "$key" = "$1" ] || continue
       val=${line#*=}
       case $val in
         \"*\") val=${val#\"}; val=${val%\"} ;;
         \'*\') val=${val#\'}; val=${val%\'} ;;
       esac
-      mode=$val
+      found=$val
     done <"$file"
   fi
+  printf '%s' "$found"
+}
+
+ec2_access_mode() {
+  local mode
+  if [ -n "${DEN_EC2_ACCESS:-}" ]; then
+    printf '%s' "$DEN_EC2_ACCESS"
+    return 0
+  fi
+  mode=$(den_link_env_get DEN_EC2_ACCESS)
   printf '%s' "${mode:-lima}"
+}
+
+ec2_sso_profile() {
+  if [ -n "${DEN_AWS_PROFILE:-}" ]; then
+    printf '%s' "$DEN_AWS_PROFILE"
+  else
+    den_link_env_get DEN_AWS_PROFILE
+  fi
 }
 
 # ControlPath=none so a stale multiplex master cannot fake success or hang.
@@ -559,9 +573,74 @@ ec2_probe() {
     "$EC2_SSH" true >/dev/null 2>&1
 }
 
+# True when the profile's AWS calls fail because the SSO token expired.
+ec2_sso_expired() {
+  local out="" rc=0
+  out=$(to_run 20 aws sts get-caller-identity --profile "$1" 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] && return 1
+  printf '%s' "$out" | grep -qiE 'Token has expired|Error loading SSO Token|SSO session|refresh failed'
+}
+
+# Resolve bun without relying on the launchd PATH.
+ec2_sso_bun() {
+  local c bun
+  if [ -n "${DEN_BUN:-}" ]; then
+    printf '%s' "$DEN_BUN"
+    return 0
+  fi
+  if c=$(command -v bun 2>/dev/null) && [ -n "$c" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  c="$HOME/.local/share/mise/shims/bun"
+  if [ -x "$c" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  c=""
+  for bun in "$HOME"/.local/share/mise/installs/bun/*/bin/bun; do
+    if [ -x "$bun" ]; then c=$bun; fi
+  done
+  if [ -n "$c" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  return 1
+}
+
+# One SSO login attempt. Sets EC2_SSO_RENEW_MSG; returns 0 ok, 1 failed, 2 unavailable.
+ec2_sso_renew() {
+  local profile="$1" script bun rc=0
+  script="${DEN_SSO_LOGIN:-$HOME/.agents/skills/aws-sso-login/scripts/login.ts}"
+  bun=$(ec2_sso_bun) || bun=""
+  if [ -z "$bun" ] || [ ! -x "$bun" ]; then
+    EC2_SSO_RENEW_MSG="bun missing"
+    return 2
+  fi
+  if [ ! -f "$script" ]; then
+    EC2_SSO_RENEW_MSG="login script missing: $script"
+    return 2
+  fi
+  to_run 200 "$bun" "$script" --profile "$profile" --timeout 180 >>"$STATE/ec2-bridge.log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$rc" -eq 124 ]; then
+    EC2_SSO_RENEW_MSG="timeout"
+  else
+    EC2_SSO_RENEW_MSG="exit $rc"
+  fi
+  return 1
+}
+
+ec2_notify_renew() {
+  to_run 10 osascript -e 'display notification "AWS SSO expired. Run: aws sso login, then den desktop up." with title "Den EC2"' >/dev/null 2>&1 || true
+}
+
 ec2_bridge_loop() {
   local tunnel_pid="" watch_pid="" ports_pid="" sleep_pid="" tunnel_next=0 ports_next=0 now was_enabled=0
-  local probe_fail=0 probe_next=0 heal_next=0 rc=0
+  local probe_fail=0 probe_next=0 heal_next=0 rc=0 profile=""
+  local renew_next=0 renew_notified=0
   local ports_host="${DEN_EC2_REX_HOST:-$EC2_SSH}"
   trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; if [ -n "${ports_pid:-}" ]; then kill "$ports_pid" 2>/dev/null || true; wait "$ports_pid" 2>/dev/null || true; fi; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
   while :; do
@@ -585,6 +664,8 @@ ec2_bridge_loop() {
         probe_next=$((now + 60))
         if ec2_probe; then
           probe_fail=0
+          renew_next=0
+          renew_notified=0
         else
           probe_fail=$((probe_fail + 1))
           if [ "$probe_fail" -ge 2 ] && [ "$now" -ge "$heal_next" ]; then
@@ -594,6 +675,8 @@ ec2_bridge_loop() {
               log "ec2: tunnel heal: ok"
               probe_fail=0
               heal_next=0
+              renew_next=0
+              renew_notified=0
               if [ -n "$tunnel_pid" ]; then
                 kill "$tunnel_pid" 2>/dev/null || true
                 wait "$tunnel_pid" 2>/dev/null || true
@@ -603,6 +686,29 @@ ec2_bridge_loop() {
             else
               log "ec2: tunnel heal: failed (exit $rc)"
               heal_next=$(( $(date +%s) + 300 ))
+              profile=$(ec2_sso_profile)
+              if [ -n "$profile" ] && [ "$now" -ge "$renew_next" ] && ec2_sso_expired "$profile"; then
+                ec2_sso_renew "$profile"
+                rc=$?
+                if [ "$rc" -eq 0 ]; then
+                  log "ec2: sso renew: ok"
+                  heal_next=0
+                  probe_next=0
+                  renew_next=0
+                  renew_notified=0
+                else
+                  if [ "$rc" -eq 2 ]; then
+                    log "ec2: sso renew: unavailable ($EC2_SSO_RENEW_MSG)"
+                  else
+                    log "ec2: sso renew: failed ($EC2_SSO_RENEW_MSG)"
+                  fi
+                  renew_next=$(( $(date +%s) + 3600 ))
+                  if [ "$renew_notified" = 0 ]; then
+                    renew_notified=1
+                    ec2_notify_renew
+                  fi
+                fi
+              fi
             fi
           fi
         fi
@@ -655,6 +761,8 @@ ec2_bridge_loop() {
       ports_next=0
       probe_fail=0
       heal_next=0
+      renew_next=0
+      renew_notified=0
       state_set ec2-ports.warned ""
     fi
     sleep 10 &
