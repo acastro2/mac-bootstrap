@@ -687,7 +687,7 @@ ec2_bridge_loop() {
               log "ec2: tunnel heal: failed (exit $rc)"
               heal_next=$(( $(date +%s) + 300 ))
               profile=$(ec2_sso_profile)
-              if [ -n "$profile" ] && ec2_sso_expired "$profile" && [ "$now" -ge "$renew_next" ]; then
+              if [ -n "$profile" ] && [ "$now" -ge "$renew_next" ] && ec2_sso_expired "$profile"; then
                 ec2_sso_renew "$profile"
                 rc=$?
                 if [ "$rc" -eq 0 ]; then
