@@ -110,24 +110,24 @@ fi
 mkdir -p "$HOME/.local/state/vm-open"
 chmod 700 "$HOME/.local/state/vm-open"
 : >>"$HOME/.local/state/vm-open/requests"
-if ! command -v code >/dev/null 2>&1 && [ ! -e "$HOME/.local/bin/code" ]; then
+#    The den owns ~/.local/bin/code: install it when missing, repair drift
+#    from vm/ec2-code-shim, and keep the replaced file as code.bak.<stamp>.
+shim_src="$REPO_DIR/vm/ec2-code-shim"
+[ -f "$shim_src" ] || die "missing $shim_src in the den checkout"
+if [ -L "$HOME/.local/bin/code" ]; then
+  bak="$HOME/.local/bin/code.bak.$(date +%Y%m%d%H%M%S)"
+  mv "$HOME/.local/bin/code" "$bak"
+  install -m 755 "$shim_src" "$HOME/.local/bin/code"
+  say "repaired code shim at $HOME/.local/bin/code (backup $bak)"
+elif [ ! -e "$HOME/.local/bin/code" ]; then
   mkdir -p "$HOME/.local/bin"
-  cat >"$HOME/.local/bin/code" <<'WRAP'
-#!/bin/sh
-# ask the Mac bridge to open this folder in VS Code over ssh den-ec2
-target=${1:-.}
-case $target in /*) ;; *) target="$(pwd)/$target" ;; esac
-if [ -d "$target" ]; then
-  target=$(cd "$target" 2>/dev/null && pwd) || exit 1
-else
-  dir=$(dirname "$target")
-  target=$(cd "$dir" 2>/dev/null && pwd) || exit 1
-fi
-mkdir -p "$HOME/.local/state/vm-open"
-printf '%s\n' "$target" >>"$HOME/.local/state/vm-open/requests"
-printf 'Requested %s in VS Code on the Mac\n' "$target"
-WRAP
-  chmod 755 "$HOME/.local/bin/code"
+  install -m 755 "$shim_src" "$HOME/.local/bin/code"
+  say "installed code shim at $HOME/.local/bin/code"
+elif ! cmp -s "$shim_src" "$HOME/.local/bin/code"; then
+  bak="$HOME/.local/bin/code.bak.$(date +%Y%m%d%H%M%S)"
+  cp -p "$HOME/.local/bin/code" "$bak"
+  install -m 755 "$shim_src" "$HOME/.local/bin/code"
+  say "repaired code shim at $HOME/.local/bin/code (backup $bak)"
 fi
 
 # 3. Browse relay user service. The Mac browser reaches this relay through the

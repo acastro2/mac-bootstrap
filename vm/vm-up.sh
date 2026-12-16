@@ -430,7 +430,7 @@ open_bridge() {
 # forwarding, no public ports, no credential files copied. With no marker this
 # loop only tests for the file every 10 s and writes nothing.
 ec2_watch_loop() {
-  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line
+  local fifo="$STATE/ec2-bridge.fifo" ssh_pid="" marker_pid="" sleep_pid="" off size line shim_line
   trap '[ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true; [ -n "${marker_pid:-}" ] && kill "$marker_pid" 2>/dev/null || true; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; rm -f "$fifo"; exit 0' TERM INT EXIT
   rm -f "$fifo"
   mkfifo "$fifo" 2>/dev/null || { log "ec2: mkfifo failed"; return 1; }
@@ -445,6 +445,10 @@ ec2_watch_loop() {
     fi
     off=$(state_get ec2-bridge.offset)
     case ${off:-} in ''|*[!0-9]*) off=0 ;; esac
+    # Repair the EC2 code shim on each (re)connect; failure only logs.
+    shim_line=$(to_run 20 bash "$HERE/ec2-code-shim-sync.sh" "$EC2_SSH" 2>&1) || true
+    shim_line=$(printf '%s\n' "$shim_line" | tr -d '\r' | awk 'NF { print; exit }')
+    log "ec2: ${shim_line:-code shim sync failed}"
     # shellcheck disable=SC2016  # expanded in the EC2 guest.
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
       -o ForwardAgent=no "$EC2_SSH" "tail -c +$((off + 1)) -F \"\$HOME/.local/state/vm-open/requests\"" \

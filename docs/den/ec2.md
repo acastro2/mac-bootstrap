@@ -439,6 +439,10 @@ file every 10 seconds: no ssh call, no log line and no state file is written.
 | Dev server ports | `vm/ec2-port-mirror.sh` (started by the EC2 bridge loop) keeps one `rex forward new -L 127.0.0.1:<port>:127.0.0.1:<port>` per open EC2 TCP port in `1024-9999` on `127.0.0.1` or `0.0.0.0`. When it attaches, it first reads each terminal's current ports (`rex block ls --all -q`, then `rex block call -b ID ports`), because Rex sends no event for ports that were already open. Then it follows `rex -S den-ec2 events --json --all` for `terminal.ports_changed` and `block_closed`. It drops a forward only on a complete scan (`status` `ok`) or a closed block, never on a `partial` scan, which can miss ports. It skips `19988` and any port already held on the Mac; no polling. `bash vm/ec2-port-mirror.test.sh` proves these rules with a stub `rex`. High ports or unusual ports need an explicit `ssh -fN -L` forward. |
 | Rex SSH | Rex connects with `ssh://den-ec2`. `--provision` tries `rex server install ssh://den-ec2 --label ec2 --yes`; if the CLI is absent, add the remote host by hand |
 
+The den owns `~/.local/bin/code` on the EC2. `vm-up` repairs it on each bridge
+connect, and a replaced file is kept as `code.bak.<stamp>`. Always use the
+`den-ec2` alias, never the raw IP.
+
 `den vm down ec2` disables the marker first. `vm/vm-up.sh` owns its bridge
 child processes and stops only those direct children when the marker goes
 away. `vm/ec2-bridge.sh disable` removes the marker and never kills a PID read
