@@ -237,10 +237,6 @@ den_ec2_config_load() {
     DEN_EC2_CONFIG_ERR="DEN_SSM_JUMP is invalid in $file"
     return 1
   fi
-  if [ "$(den_ec2_access_mode)" = mac-ssm ] && [ -z "${DEN_SSM_JUMP:-}" ]; then
-    DEN_EC2_CONFIG_ERR="DEN_SSM_JUMP is missing in $file (required for DEN_EC2_ACCESS=mac-ssm)"
-    return 1
-  fi
   DEN_EC2_LIMA_HOST=${DEN_EC2_LIMA_HOST:-$DEN_EC2_LIMA_HOST_DEFAULT}
   DEN_EC2_SSH_HOST=${DEN_EC2_SSH_HOST:-$DEN_EC2_SSH_HOST_DEFAULT}
   return 0
