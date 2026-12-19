@@ -1094,13 +1094,51 @@ echo "$a $b"
 RCPROBE
 }
 
+# den_vm_login_pending <vm>: true when guest gh, acastro2 or Obsidian login
+# or Obsidian sync setup still needs the interactive preflight pass.
+den_vm_login_pending() {
+  local vm=${1:-} owner="" q=""
+  [ -n "$vm" ] || return 0
+  if den_vm_to 20 limactl shell "$vm" -- bash -c \
+    "${DEN_GUEST_ENV}! command -v gh >/dev/null 2>&1 || ! gh auth status --active --hostname github.com >/dev/null 2>&1" </dev/null >/dev/null 2>&1; then
+    return 0
+  fi
+  if declare -F config_repos_gh_user >/dev/null && owner=$(config_repos_gh_user); then
+    q=$(printf '%q' "$owner")
+    if den_vm_to 20 limactl shell "$vm" -- bash -c \
+      "${DEN_GUEST_ENV}gh auth status --active --hostname github.com >/dev/null 2>&1 && ! { t=\$(gh auth token --hostname github.com --user $q 2>/dev/null) && [ \"\$(GH_TOKEN=\$t gh api user -q .login 2>/dev/null)\" = $q ]; }" </dev/null >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  if den_vm_to 20 limactl shell "$vm" -- bash -c \
+    "${DEN_GUEST_ENV}! command -v ob >/dev/null 2>&1 || ! ob sync-list-remote --json >/dev/null 2>&1" </dev/null >/dev/null 2>&1; then
+    return 0
+  fi
+  if den_vm_to 20 limactl shell "$vm" -- bash -c \
+    "${DEN_GUEST_ENV}! command -v ob >/dev/null 2>&1 || ! ob sync-status --path \"\$HOME/Developer/obsidian\" >/dev/null 2>&1" </dev/null >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
 den_preflight_hook_vm() {
-  local idx=""
+  local idx="" selected=0 owner="" q=""
   if [ "$(den_os)" != macos ]; then
     return 0
   fi
-  idx=$(den_phase_index vm) || return 0
-  if ! den_phase_selected "$idx"; then
+  DEN_VM_LOGIN_CHANGED=0
+  export DEN_VM_LOGIN_CHANGED
+  idx=$(den_phase_index vm) || idx=""
+  if [ -n "$idx" ] && den_phase_selected "$idx"; then
+    selected=1
+  fi
+  if [ "$selected" = 0 ]; then
+    idx=$(den_phase_index vm-login) || return 0
+    if den_phase_selected "$idx"; then
+      selected=1
+    fi
+  fi
+  if [ "$selected" = 0 ]; then
     return 0
   fi
   den_is_tty || return 0
@@ -1112,6 +1150,7 @@ den_preflight_hook_vm() {
   fi
   if den_vm_to 20 limactl shell "$AGENT_VM" -- bash -c \
     "${DEN_GUEST_ENV}command -v gh >/dev/null 2>&1 && ! gh auth status --active --hostname github.com >/dev/null 2>&1" >/dev/null 2>&1; then
+    DEN_VM_LOGIN_CHANGED=1
     ui_info "vm: gh is not signed in inside $AGENT_VM; starting gh auth login"
     if ! den_vm_to 600 limactl shell --tty=true "$AGENT_VM" -- bash -c \
       "${DEN_GUEST_ENV}gh auth login --web --git-protocol https && gh auth setup-git"; then
@@ -1121,11 +1160,11 @@ den_preflight_hook_vm() {
   # The guest's gh may hold only the work account; the private config repos
   # need their owner's login next to it (see lib/phases/48-config-repos.sh).
   # gh makes a new login active, so the previous account gets the slot back.
-  local owner="" q=""
   if declare -F config_repos_gh_user >/dev/null && owner=$(config_repos_gh_user); then
     q=$(printf '%q' "$owner")
     if den_vm_to 20 limactl shell "$AGENT_VM" -- bash -c \
       "${DEN_GUEST_ENV}command -v gh >/dev/null 2>&1 && gh auth status --active --hostname github.com >/dev/null 2>&1 && ! { t=\$(gh auth token --hostname github.com --user $q 2>/dev/null) && [ \"\$(GH_TOKEN=\$t gh api user -q .login 2>/dev/null)\" = $q ]; }" >/dev/null 2>&1; then
+      DEN_VM_LOGIN_CHANGED=1
       ui_info "vm: the guest's gh has no working $owner login (it owns the config repos); sign in as $owner"
       if ! den_vm_to 600 limactl shell --tty=true "$AGENT_VM" -- bash -c \
         "${DEN_GUEST_ENV}active=\$(gh api user -q .login 2>/dev/null); gh auth login --hostname github.com --web --git-protocol https || exit 1; if [ -n \"\$active\" ] && [ \"\$active\" != $q ]; then gh auth switch --hostname github.com --user \"\$active\" >/dev/null; fi"; then
@@ -1135,6 +1174,7 @@ den_preflight_hook_vm() {
   fi
   if den_vm_to 20 limactl shell "$AGENT_VM" -- bash -c \
     "${DEN_GUEST_ENV}command -v ob >/dev/null 2>&1 && ! ob sync-list-remote --json >/dev/null 2>&1" >/dev/null 2>&1; then
+    DEN_VM_LOGIN_CHANGED=1
     ui_info "vm: Obsidian Headless is not signed in; starting ob login (email, password, 2FA)"
     if ! den_vm_to 600 limactl shell --tty=true "$AGENT_VM" -- bash -c "${DEN_GUEST_ENV}ob login"; then
       ui_warn "vm: ob login did not finish; vault sync is skipped"
@@ -1161,6 +1201,7 @@ den_preflight_hook_vm() {
       fi
     fi
     if [ -n "$vault" ]; then
+      DEN_VM_LOGIN_CHANGED=1
       ui_info "vm: setting up Obsidian Sync for vault '$vault' in ~/Developer/obsidian"
       # The name travels in the environment: no quoting reaches the guest shell.
       den_vm_to 600 limactl shell --tty=true "$AGENT_VM" -- env OBSIDIAN_VAULT="$vault" bash -c \
@@ -1174,6 +1215,7 @@ den_preflight_hook_vm() {
   rcf=$(den_vm_rc_flags) || rcf=""
   case $rcf in
     *no*)
+      DEN_VM_LOGIN_CHANGED=1
       ui_info "vm: Claude Remote Control is off in $AGENT_VM (consent or ~/Developer trust missing)"
       if ui_confirm "Turn on Claude Remote Control in $AGENT_VM? claude.ai and the Claude app can then run Claude in ~/Developer there."; then
         den_vm_to 30 limactl shell "$AGENT_VM" -- bash -c "${DEN_GUEST_ENV}bash -s" >/dev/null 2>&1 <<'RCSET' || true

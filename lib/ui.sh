@@ -161,7 +161,8 @@ ui_confirm() {
 
 ui_input() {
   local prompt=${1:-} default=${2:-} value=""
-  if [ ! -t 0 ] || [ ! -t 1 ]; then
+  # Stdout is the captured answer: check stdin only, and prompt on stderr.
+  if [ ! -t 0 ]; then
     printf '%s\n' "$default"
     return 0
   fi

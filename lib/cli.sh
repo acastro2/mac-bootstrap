@@ -58,6 +58,57 @@ den_doctor_self() {
   return 0
 }
 
+# Read-only move-readiness warnings: uncommitted/unpushed config repos and
+# local SSH private key files. Warnings only, always returns 0.
+den_doctor_move_ready() {
+  local repo rel dirty upstream ahead f key_names
+  for repo in "$HOME/.config/opencode" "$HOME/.claude" "$HOME/.agents/skills"; do
+    if [ ! -d "$repo/.git" ]; then
+      continue
+    fi
+    rel=${repo#"$HOME"/}
+    dirty=$(git -C "$repo" status --porcelain 2>/dev/null) || dirty=""
+    if [ -n "$dirty" ]; then
+      printf '  ! %s has uncommitted changes (commit or push it)\n' "$rel"
+    fi
+    upstream=$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || upstream=""
+    if [ -n "$upstream" ]; then
+      ahead=$(git -C "$repo" rev-list --count "$upstream..HEAD" 2>/dev/null) || ahead=0
+      if [ "${ahead:-0}" -gt 0 ]; then
+        printf '  ! %s has %s unpushed commit(s)\n' "$rel" "$ahead"
+      fi
+    elif git -C "$repo" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      ahead=$(git -C "$repo" rev-list --count HEAD --not --remotes 2>/dev/null) || ahead=0
+      if [ "${ahead:-0}" -gt 0 ]; then
+        printf '  ! %s has %s commit(s) not pushed to a remote\n' "$rel" "$ahead"
+      fi
+    fi
+  done
+
+  if [ -d "$HOME/.ssh" ]; then
+    key_names=""
+    for f in "$HOME/.ssh"/*; do
+      if [ ! -f "$f" ]; then
+        continue
+      fi
+      case ${f##*/} in
+        *.pub|known_hosts*|authorized_keys*|config*) continue ;;
+      esac
+      if head -n 1 "$f" 2>/dev/null | grep -q 'PRIVATE KEY'; then
+        if [ -z "$key_names" ]; then
+          key_names=${f##*/}
+        else
+          key_names="$key_names, ${f##*/}"
+        fi
+      fi
+    done
+    if [ -n "$key_names" ]; then
+      printf '  ! local private key files in ~/.ssh (%s); ssh uses the 1Password IdentityAgent, so import them into 1Password (or set IdentityAgent explicitly in ~/.ssh/config to the default agent); remove any unused local files\n' "$key_names"
+    fi
+  fi
+  return 0
+}
+
 den_cmd_doctor() {
   local strict=0 fn name rc total=0 broken=0
   while [ $# -gt 0 ]; do
@@ -67,6 +118,7 @@ den_cmd_doctor() {
     esac
     shift
   done
+  den_config_load
   ui_banner
   DEN_DOCTOR_PHASES=""
   for fn in $(declare -F | awk '{print $3}' | grep '^den_doctor_' | sort || true); do
@@ -347,6 +399,7 @@ den_cmd_clean() {
   # human decision every time (CONTRACT: typed confirmation of the exact list).
   # The check sits below the dry-run branch: a dry run removes nothing, so it
   # never needs the typed confirmation.
+  den_config_load
   den_clean_plan_build "$host_drift"
   ui_section "Clean"
   if [ "$dry" = 1 ]; then
@@ -800,50 +853,103 @@ den_cmd_sessions() {
 
 # ── setup ─────────────────────────────────────────────────────────────
 
-den_config_write_value() { # key value
-  local key=${1:-} value=${2:-} tmp escaped
-  if [ -z "$key" ]; then
+den_config_write_path_value() { # file key value
+  local file=${1:-} key=${2:-} value=${3:-} tmp escaped
+  if [ -z "$file" ] || [ -z "$key" ]; then
+    return 1
+  fi
+  if ! mkdir -p "$(dirname "$file")"; then
     return 1
   fi
   # shellcheck disable=SC2016  # the backticks and dollars are sed patterns
   escaped=$(printf '%s' "$value" |
     sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g')
-  tmp="$DEN_CONFIG.den-tmp.$$"
-  if [ -f "$DEN_CONFIG" ]; then
+  tmp="$file.den-tmp.$$"
+  if [ -f "$file" ]; then
     awk -v k="$key" -v v="$escaped" '
       index($0, k "=") == 1 { printf "%s=\"%s\"\n", k, v; done = 1; next }
       { print }
       END { if (!done) printf "%s=\"%s\"\n", k, v }
-    ' "$DEN_CONFIG" >"$tmp" || return 1
+    ' "$file" >"$tmp" || return 1
   else
     printf '%s="%s"\n' "$key" "$escaped" >"$tmp" || return 1
   fi
-  mv "$tmp" "$DEN_CONFIG"
+  mv "$tmp" "$file"
+}
+
+den_config_write_value() { # key value
+  den_config_write_path_value "$DEN_CONFIG" "${1:-}" "${2:-}"
+}
+
+den_profile_write() { # personal|work
+  local name=${1:-} dir="$HOME/.config/den" tmp
+  if [ -z "$name" ]; then
+    return 1
+  fi
+  if ! mkdir -p "$dir"; then
+    return 1
+  fi
+  tmp="$dir/.profile.tmp.$$"
+  printf '%s\n' "$name" >"$tmp" || return 1
+  mv "$tmp" "$dir/profile" || return 1
+  chmod 600 "$dir/profile" 2>/dev/null || true
 }
 
 den_cmd_setup() {
-  local value current toggle answer
+  local value current toggle answer profile="" local_env="$HOME/.config/den/local.env"
   if [ $# -gt 0 ]; then
     den_die "den setup takes no arguments"
   fi
   den_config_load
   if ! den_is_tty; then
-    ui_info "no terminal: edit $DEN_CONFIG by hand, then run den up"
-    ui_info "keys: OP_VAULT, GIT_NAME, GIT_EMAIL, AGENT_VM, DEN_MACOS_DEFAULTS, DEN_TOUCHID_SUDO, DEN_REX, DEN_OPENCODE_WEB, DEN_VM, DEN_BROWSE_TUNNEL"
+    ui_info "no terminal: edit $local_env by hand, then run den up"
+    ui_info "profile: $HOME/.config/den/profile (personal or work)"
+    ui_info "keys in $local_env: OP_VAULT, GIT_NAME, GIT_EMAIL, AGENT_VM, DEN_MACOS_DEFAULTS, DEN_TOUCHID_SUDO, DEN_REX, DEN_OPENCODE_WEB, DEN_VM, DEN_BROWSE_TUNNEL, DEN_HOST_MISE, DEN_HOST_AGENTS"
+    ui_info "work keys in $local_env: GIT_WORK_NAME, GIT_WORK_EMAIL, GIT_WORK_ORGS, GIT_WORK_DIRS"
     exit 0
   fi
   den_state_dir_init
   ui_banner
   ui_section "Setup"
-  ui_info "editing $DEN_CONFIG"
+  while true; do
+    profile=$(ui_input "profile (personal or work)" "${DEN_PROFILE:-personal}")
+    case $profile in
+      1|personal) profile=personal; break ;;
+      2|work) profile=work; break ;;
+      *) ui_warn "unknown profile: $profile (choose personal or work)" ;;
+    esac
+  done
+  if ! den_profile_write "$profile"; then
+    den_die "setup: could not write $HOME/.config/den/profile"
+  fi
+  ui_ok "profile: $profile (wrote $HOME/.config/den/profile)"
+  DEN_PROFILE=$profile
+  export DEN_PROFILE
+  den_config_load
+  ui_info "editing $local_env"
+  if [ "$profile" = work ]; then
+    value=$(ui_input "work git user name (blank allowed)" "${GIT_WORK_NAME:-}")
+    den_config_write_path_value "$local_env" GIT_WORK_NAME "$value" ||
+      den_die "setup: could not write $local_env"
+    value=$(ui_input "work git user email (blank allowed)" "${GIT_WORK_EMAIL:-}")
+    den_config_write_path_value "$local_env" GIT_WORK_EMAIL "$value" ||
+      den_die "setup: could not write $local_env"
+    value=$(ui_input "work GitHub orgs, comma-separated (blank allowed)" "${GIT_WORK_ORGS:-}")
+    den_config_write_path_value "$local_env" GIT_WORK_ORGS "$value" ||
+      den_die "setup: could not write $local_env"
+  fi
   value=$(ui_input "1Password vault" "${OP_VAULT:-Private}")
-  den_config_write_value OP_VAULT "$value" || den_die "setup: could not write $DEN_CONFIG"
+  den_config_write_path_value "$local_env" OP_VAULT "$value" ||
+    den_die "setup: could not write $local_env"
   value=$(ui_input "git user name" "${GIT_NAME:-}")
-  den_config_write_value GIT_NAME "$value" || den_die "setup: could not write $DEN_CONFIG"
+  den_config_write_path_value "$local_env" GIT_NAME "$value" ||
+    den_die "setup: could not write $local_env"
   value=$(ui_input "git user email" "${GIT_EMAIL:-}")
-  den_config_write_value GIT_EMAIL "$value" || den_die "setup: could not write $DEN_CONFIG"
+  den_config_write_path_value "$local_env" GIT_EMAIL "$value" ||
+    den_die "setup: could not write $local_env"
   value=$(ui_input "Lima agent VM name" "${AGENT_VM:-agent}")
-  den_config_write_value AGENT_VM "$value" || den_die "setup: could not write $DEN_CONFIG"
+  den_config_write_path_value "$local_env" AGENT_VM "$value" ||
+    den_die "setup: could not write $local_env"
   for toggle in DEN_MACOS_DEFAULTS DEN_TOUCHID_SUDO DEN_REX DEN_OPENCODE_WEB DEN_VM DEN_BROWSE_TUNNEL; do
     eval "current=\${$toggle:-1}"
     if [ "$current" = 0 ]; then
@@ -856,9 +962,11 @@ den_cmd_setup() {
     else
       answer=0
     fi
-    den_config_write_value "$toggle" "$answer" || den_die "setup: could not write $DEN_CONFIG"
+    den_config_write_path_value "$local_env" "$toggle" "$answer" ||
+      den_die "setup: could not write $local_env"
   done
-  ui_ok "wrote $DEN_CONFIG"
+  chmod 600 "$local_env" 2>/dev/null || true
+  ui_ok "wrote machine values to $local_env"
   if ui_confirm "run den up now?"; then
     den_cmd_up
   fi

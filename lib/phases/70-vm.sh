@@ -13,6 +13,14 @@ den_phase vm \
   --lane vm \
   --after secrets
 
+den_phase vm-login \
+  --title "Agent VM logins" \
+  --about "gh and Obsidian logins in the VM, then Obsidian Sync configured" \
+  --os macos \
+  --toggle DEN_VM \
+  --needs "secrets vm" \
+  --lane vm
+
 phase_vm() {
   local vm=${AGENT_VM:-}
   if [ -z "$vm" ]; then
@@ -41,6 +49,27 @@ phase_vm() {
   if [ "${VM_REX_INSTALLED:-0}" = 1 ]; then
     ui_info "Rex.app, once per Mac: Cmd-Shift-P > Add Remote Host... > ssh://lima-$vm, then Switch Host"
   fi
+}
+
+# The VM login pass runs after vm exists: preflight prompts gh/acastro2/ob and
+# sync-setup, then this syncs keys and reprovisions the guest. Without that
+# preflight pass, incomplete logins skip with the den fix command.
+phase_vm_login() {
+  local vm=${AGENT_VM:-}
+  if [ -z "$vm" ]; then
+    den_skip "AGENT_VM is empty in config.env" "set AGENT_VM in config.env"
+  fi
+  if [ "${DEN_VM_LOGIN_CHANGED:-0}" = 1 ]; then
+    vm_sync_keys "$vm"
+    vm_sync_relay_token "$vm"
+    vm_guest_provision "$vm"
+    ui_ok "$vm: logins applied and Obsidian Sync configured"
+    return 0
+  fi
+  if den_vm_login_pending "$vm"; then
+    den_skip "VM logins and Obsidian setup need a pass after the VM exists" "den fix"
+  fi
+  ui_ok "$vm: logins and Obsidian Sync are configured"
 }
 
 # vm_restart_if_requested <vm>: the guest asks for one restart when its

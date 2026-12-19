@@ -1,0 +1,7 @@
+# Work Mac host pins: only Bun on the host for the harness; the rest run in the VM.
+[tools]
+bun = "1.4.5"
+
+[settings]
+experimental = true
+python.github_attestations = false

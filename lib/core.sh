@@ -97,14 +97,52 @@ den_is_tty() {
   return 1
 }
 
+den_profiles_valid() {
+  local dir="${DEN_ROOT:-}/profiles" f name out=""
+  for f in "$dir"/*.env; do
+    if [ -r "$f" ]; then
+      name=${f##*/}
+      name=${name%.env}
+      case $out in
+        '') out=$name ;;
+        *) out="$out, $name" ;;
+      esac
+    fi
+  done
+  printf '%s' "${out:-none}"
+}
+
 den_config_load() {
+  local profile_env="" chosen_profile=""
+  if [ -z "${DEN_PROFILE:-}" ] && [ -r "$HOME/.config/den/profile" ]; then
+    DEN_PROFILE=$(sed -n '1p' "$HOME/.config/den/profile" 2>/dev/null | tr -d ' \t\r') || DEN_PROFILE=""
+  fi
+  if [ -z "${DEN_PROFILE:-}" ]; then
+    DEN_PROFILE=personal
+  fi
+  case $DEN_PROFILE in
+    ''|*[!a-z0-9-]*|[!a-z0-9]*)
+      den_die "invalid DEN_PROFILE: $DEN_PROFILE (want [a-z0-9][a-z0-9-]*; valid profiles: $(den_profiles_valid))"
+      ;;
+  esac
+  profile_env="${DEN_ROOT:-}/profiles/$DEN_PROFILE.env"
+  if [ ! -r "$profile_env" ]; then
+    den_die "unknown DEN_PROFILE: $DEN_PROFILE (valid profiles: $(den_profiles_valid))"
+  fi
+  chosen_profile=$DEN_PROFILE
+  export DEN_PROFILE
   if [ -r "$DEN_CONFIG" ]; then
     # shellcheck disable=SC1090
     . "$DEN_CONFIG"
   fi
+  # shellcheck disable=SC1090
+  . "$profile_env"
   if [ -r "$HOME/.config/den/local.env" ]; then
     # shellcheck source=/dev/null
     . "$HOME/.config/den/local.env"
+  fi
+  if [ "${DEN_PROFILE:-}" != "$chosen_profile" ]; then
+    den_die "DEN_PROFILE must be set in the environment or ~/.config/den/profile, not ~/.config/den/local.env"
   fi
   if [ -z "${OP_VAULT:-}" ]; then
     OP_VAULT=Private

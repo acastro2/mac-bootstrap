@@ -32,7 +32,8 @@ purpose, in one commit with the code that needs the change.
 ## Layout
 
 ```text
-bootstrap.sh          stage 0: CLT, Homebrew, git, clone repo, exec bin/den up "$@".
+bootstrap.sh          stage 0: CLT, Homebrew, git, clone repo, 1Password app + CLI
+                      (warn and continue on failure), exec bin/den up "$@".
                       Keeps every current flag (--only, --skip, --clean, --dump-*,
                       --export-*, --import-sessions, --strict) by passing them through.
 bin/den               the CLI (see "CLI").
@@ -43,6 +44,9 @@ lib/registry.sh       managed install registry (moved as is from bootstrap.sh).
 lib/phases/<NN>-<name>.sh   one file per phase; NN sets run order.
 vm/                   lima-dev.yaml, vm-up.sh, guest-heal.sh, guest-provision.sh, burn.sh, burn.test.sh, README.md (VM lane).
 config.env            public config (committed). Toggles live here.
+profiles/<name>.env   profile overrides sourced after config.env (personal, work).
+profiles/<name>.Brewfile  Mac Brewfile fragment for the active profile.
+profiles/<name>.mise.toml host mise pins written by the host-mise phase.
 ```
 
 ## UI (lib/ui.sh)
@@ -72,12 +76,37 @@ every mode; `plain` output has no escape codes.
 
 ### Config
 
-`den_config_load`: sources `config.env` from the repo root (never from `$PWD`),
-then `~/.config/den/local.env` if present (machine overrides, not committed).
-Unknown keys are allowed. The repo root is `DEN_ROOT` (resolved from
-`bin/den`'s real path).
+`den_config_load` picks the profile and sources config files in order:
+`config.env` from the repo root (never from `$PWD`), then
+`profiles/<DEN_PROFILE>.env`, then `~/.config/den/local.env` if present
+(machine overrides, not committed, wins last). Unknown keys are allowed. The
+repo root is `DEN_ROOT` (resolved from `bin/den`'s real path).
 
-Toggles (all default as shown in `config.env`):
+Profile selection, first match wins: `DEN_PROFILE` from the environment; else
+the first line of `~/.config/den/profile`; else `personal`. The name must match
+`[a-z0-9][a-z0-9-]*` and `profiles/<profile>.env` must be readable. An invalid
+or unknown profile calls `den_die` with the valid list (`den_profiles_valid`).
+`DEN_PROFILE` belongs in the environment or `~/.config/den/profile`, never in
+`~/.config/den/local.env`: if local.env changes it from the chosen value,
+`den_config_load` calls `den_die` with that rule. A non-empty `DEN_PROFILE` on
+`den up` is saved to `~/.config/den/profile` (mode 600) after config load, not
+on `--dry-run`; a failed write warns.
+
+| Profile | Settings | Meaning |
+| --- | --- | --- |
+| `personal` (default) | `DEN_VM=1`, `DEN_HOST_MISE=1`, `DEN_HOST_AGENTS=1` | VM plus host mise toolchains, host dev tools and host agent permission rows |
+| `work` | `DEN_VM=1`, `DEN_HOST_MISE=0`, `DEN_HOST_AGENTS=0` | VM only; common Brewfile plus Edge, host mise only Bun |
+
+`den setup` rejects an invalid profile by re-prompting until `personal|work|1|2`
+(never falling back to personal from a typo), then writes the chosen profile to
+`~/.config/den/profile`. It writes
+machine values (`OP_VAULT`, `GIT_NAME`, `GIT_EMAIL`, `AGENT_VM` and its
+toggles) to `~/.config/den/local.env` (mode 600), never to the committed
+`config.env`. On `work`, it also asks for `GIT_WORK_NAME`, `GIT_WORK_EMAIL`,
+`GIT_WORK_ORGS` and writes them to `local.env`. `GIT_WORK_DIRS` is read from
+`local.env` only.
+
+Toggles (all default as shown in `config.env`; profile `.env` may override):
 
 | Variable | Phases it gates |
 | --- | --- |
@@ -92,6 +121,8 @@ Toggles (all default as shown in `config.env`):
 | `DEN_NIGHTLY=1` | `nightly` phase: installs `~/Library/LaunchAgents/io.mac-bootstrap.nightly.plist` on macOS, or `~/.config/systemd/user/den-nightly.{service,timer}` on EC2 Linux (04:00 `den nightly`); `0` disables and removes them |
 | `DEN_NIGHTLY_TZ=""` | optional IANA timezone for the Linux `den-nightly.timer` `OnCalendar` line (empty = host time; set per machine in `~/.config/den/local.env`; validated with `systemd-analyze calendar`) |
 | `DEN_NIGHTLY_LOCAL=0` | set `1` to allow `den nightly` and the `nightly` systemd timer on a non-EC2 Linux host (Lima guests stay driven by the Mac when unset) |
+| `DEN_HOST_MISE=0` | host-mise (macOS mise toolchains from `profiles/<profile>.mise.toml`) |
+| `DEN_HOST_AGENTS=0` | host agent permission rows in `den permissions` / `den doctor` |
 
 Runtime env: `DEN_BREW_UPGRADE=1` makes `lib/phases/20-packages.sh` run `brew update` and `brew bundle --upgrade` instead of `--no-upgrade`, and `lib/phases/70-vm.sh` passes it into the guest `den up`. Set by `den nightly`.
 
@@ -195,6 +226,19 @@ built with `printf` + escaping — jq may not exist yet):
 
 `den fix` reruns phases whose last status was `skipped` or `failed`.
 
+### Move-ready doctor (`den_doctor_move_ready`)
+
+`den doctor` adds warnings only (always returns 0, never counted as broken):
+
+- `~/.config/opencode`, `~/.claude`, `~/.agents/skills` when a config repo has
+  uncommitted changes, unpushed commits, or commits with no upstream. The
+  message names the repo and the count.
+- local private key files in `~/.ssh`, naming the key files and saying ssh
+  uses the 1Password IdentityAgent, so import them into 1Password (or set
+  `IdentityAgent` explicitly in `~/.ssh/config` to the default agent) and
+  remove unused local files; den's ssh phase writes the 1Password
+  IdentityAgent. No ssh-agent identity claim is made.
+
 ## Secrets (lib/secrets.sh)
 
 Source of truth: the 1Password **Document** titled `den` (file `den.json`) in
@@ -221,7 +265,9 @@ Source of truth: the 1Password **Document** titled `den` (file `den.json`) in
 3. Neither: phases that need `secrets` are skipped with fix
    "drop den.json at ~/den.json, or approve the 1Password prompt".
 
-No `op signin` is offered at any point.
+No `op signin` is offered at any point. When `op` is missing, or 1Password is
+not signed in and the read fails, `den_secrets_load` warns the user to sign in
+to 1Password, then run `den fix`. No `op account list` gate.
 
 The JSON is validated (`version` 1, `env` an object of strings). It is held in
 a mode-600 file under `$DEN_RUNTIME` (`mktemp -d`, removed on exit), never in
@@ -242,7 +288,44 @@ reason. The old file is kept as `<out>.bak` before replace.
 `~/.config/opencode/.secrets` before `den_render_env` (which purges a local
 source file), and `vm_sync_keys` copies those files into the Lima VM, so
 OpenCode can read keys via `{file:...}` even when started without an
-interactive shell.
+interactive shell. The files are what the OpenCode config's MCP `{file:...}`
+references read (jev, context7, exa).
+
+## Git identity (lib/phases/32-git.sh)
+
+Global `user.name` and `user.email` stay personal (`GIT_NAME`, `GIT_EMAIL`) on
+both profiles. `den_git_gh_helper` makes `gh` the github.com credential helper
+when none is set. `den_git_personal_helpers` routes pushes to the owners in
+`GIT_PERSONAL_OWNERS` (default `acastro2`) to the `acastro2` gh token without
+changing the active account, and sets `credential.https://github.com.useHttpPath`.
+
+Work identity is machine-local and never in the public repo. `den_git_work_config`:
+
+- Writes nothing when `GIT_WORK_EMAIL` is empty.
+- Writes `~/.config/git/work.gitconfig` (mode 600): `user.name` from
+  `GIT_WORK_NAME` (else `GIT_NAME`), `user.email` from `GIT_WORK_EMAIL`.
+- Writes `~/.config/git/den-profile.gitconfig` with `includeIf` rules:
+  `hasconfig:remote.*.url:https://github.com/<org>/**` and
+  `hasconfig:remote.*.url:git@github.com:<org>/**` for each entry in
+  `GIT_WORK_ORGS`, and `gitdir:<dir>/` for each entry in `GIT_WORK_DIRS`.
+- Adds `include.path` for `den-profile.gitconfig` to the global git config
+  once.
+
+## Host mise (lib/phases/42-mise.sh)
+
+`host-mise` (macOS, toggle `DEN_HOST_MISE`, needs `net`) copies
+`profiles/<profile>.mise.toml` to `~/.config/mise/config.toml`, runs
+`mise trust`, then `mise install`. The personal profile pins host runtimes;
+the work profile pins only Bun 1.4.5. The `mise` phase (Linux) is unchanged.
+`den doctor` host drift reads the active profile mise file and treats its
+declared tools as declared.
+
+## Config repos (lib/phases/48-config-repos.sh)
+
+After syncing `~/.config/opencode`, `~/.claude` and `~/.agents/skills`, the
+phase runs `~/.config/opencode/bin/install.sh` when it is executable (refreshes
+the jev/jev-mcp CLI links) and links `~/.local/bin/kb` to
+`~/.agents/skills/kb/bin/kb` when that file is executable.
 
 ## CLI (bin/den)
 
@@ -250,9 +333,9 @@ interactive shell.
 den                     dashboard: VM, relay, tunnel now; last run; next steps; fun line
 den up [--only a,b] [--skip a,b] [--dry-run]   run phases (preflight first)
 den fix                 rerun what was skipped or failed last time
-den doctor [--strict]   read-only health, incl. VM, relay, tunnel, vm-up agent
+den doctor [--strict]   read-only health, incl. VM, relay, tunnel, vm-up agent, move_ready warnings
 den phases              list phases: name, toggle, needs, about
-den setup               wizard: writes config.env values, then offers den up
+den setup               wizard: writes ~/.config/den/profile and machine values to ~/.config/den/local.env (mode 600), never config.env; offers den up
 den secrets import <path> | status
 den vm up|down|shell|status|logs|rebuild|obsidian-sync
 den vm up|down|restart|shell|status ec2   opt-in EC2 workstation (lib/ec2.sh, docs/den/ec2.md)
@@ -294,22 +377,34 @@ same commit.
 
 
 The VM is the dev box; the Mac is the window, the keys, the browser and the VM
-host. Coding happens in the VM.
+host. Coding happens in the VM. The `personal` profile also puts host dev tools
+and host agents on the Mac; the `work` profile stays lean. Details: `profiles/`
+and the Profiles section of `README.md`.
 
 | Installs on | What |
 | --- | --- |
 | **Both** | Claude Code, OpenCode, their config repos (`~/.claude`, `~/.config/opencode`), skills (`~/.agents/skills`), Claude Code marketplaces and enabled plugins from `~/.claude/settings.json`, git, gh (alias `co` = `pr checkout`), chezmoi, zsh + Zim, starship, carapace, fzf, eza, bat, ripgrep, fd, jq, yq, neovim, gum, rex-agent-restore, uv, ffmpeg (Mac: for scribe only) |
-| **Mac only** | 1Password app + `op`, Rex.app, Lima, VS Code (+ Remote-SSH), browse relay, fonts, shellcheck, desktop apps (Jumpcut, Beyond Compare, KeepingYouAwake), Session Manager plugin (cask) |
-| **VM only** | mise and every toolchain it pins (go, node, pnpm, python, dotnet, opentofu, Playwright, ctx7), Docker Engine, kubectl, k9s, helm, awscli, snowflake-cli, pgcli, crane, tflint, pre-commit, gitleaks, repomix, doggo, PostgreSQL (latest major), redis, asdf, opentunnel, cortex, tgrep, Playwright + browser-use (uv), Unity Gateway (`ug`, `ucode` via uv), Pants, Session Manager plugin, `oc-watchdog` and `vm-disk-cleanup`, the Rex server |
-| **Nowhere** | Zed, Ghostty, Claude desktop, Cursor CLI, pi, herdr, reverse-engineer-anything (REA) and Hopper, Copilot CLI, mas, Colima/docker/docker-compose on the Mac |
+| **Mac only** | 1Password app + `op`, Rex.app, Lima, VS Code (+ Remote-SSH), browse relay, fonts, shellcheck, desktop apps (Jumpcut, Beyond Compare, KeepingYouAwake), Session Manager plugin (cask). Common Brewfile also adds Tailscale (`tailscale-app`) and OneDrive (`onedrive`). On the `personal` profile the Mac also gets host dev tools and agent apps (`profiles/personal.Brewfile`), `opentunnel` (the VM also has it), host mise toolchains (`profiles/personal.mise.toml`) and host agent permission rows. On `work` the Mac stays lean: common Brewfile + Edge (`profiles/work.Brewfile`) and host mise only Bun. |
+| **VM only** | mise and every toolchain it pins (go, node, pnpm, python, dotnet, opentofu, Playwright, ctx7), Docker Engine, kubectl, k9s, helm, awscli, snowflake-cli, pgcli, crane, tflint, pre-commit, gitleaks, repomix, doggo, PostgreSQL (latest major), redis, asdf, cortex, tgrep, Playwright + browser-use (uv), Unity Gateway (`ug`, `ucode` via uv), Pants, Session Manager plugin, `oc-watchdog` and `vm-disk-cleanup`, the Rex server. On the work profile, everything except Bun stays in the VM. |
+| **Nowhere** | Zed, Ghostty, Claude desktop, Cursor CLI, pi, herdr, reverse-engineer-anything (REA) and Hopper, Copilot CLI, mas, Colima/docker/docker-compose on the Mac. Exceptions in the `personal` profile: Colima/docker/docker-compose, Copilot CLI, and Claude/Codex/OpenCode desktop install on the personal Mac through `profiles/personal.Brewfile`. |
 
 Additions decided 2026-11-18:
 
 - **Mac Brewfile adds:** `gum`, `mcat`, `uv`, `ffmpeg`, `shellcheck`,
   `bats-core`, `peekaboo` (tap `openclaw/tap`), casks `obsidian`, `rectangle`,
-  and `hex` (tap `anomalyco/tap`; scribe's speech-to-text).
+  `hex` (tap `anomalyco/tap`; scribe's speech-to-text), `tailscale-app` and
+  `onedrive`. Every Mac Brewfile consumer also reads the active profile
+  fragment `profiles/<profile>.Brewfile`; casks Jamf/MDM already keeps in
+  `/Applications` (`DEN_EXTERNAL_APPS`, root-owned app) are still skipped.
+  A user-owned app already in `/Applications` that is not in `brew list
+  --cask` is also skipped by `packages`, with a warning naming the app and fix
+  so `brew bundle` does not fail. `appdir` moves only brew-installed casks and
+  Rex, never uninstalls an unmanaged app, and `den doctor`'s app check flags
+  only brew-installed casks left in `/Applications`.
 - **Brewfile.linux adds:** `gum`, `mcat`, `uv`, `ffmpeg`, `asdf`, and
-  `opentunnel` (tap `anomalyco/tap`). Nothing else from the undeclared list.
+  `opentunnel` (tap `anomalyco/tap`). The personal profile installs
+  `opentunnel` on the Mac too (the VM also has it). Nothing else from the
+  undeclared list.
 - **Versions in the VM:** the LTS release wherever one exists (Node `lts`,
   .NET LTS, Java LTS if Java is ever added, Ubuntu 24.04 LTS image); latest
   stable for everything without LTS (Go, Python, OpenTofu, pnpm, Playwright,
@@ -319,19 +414,49 @@ Additions decided 2026-11-18:
 - **`cat` alias:** `alias cat=mcat` only when `mcat` is on PATH.
 - **Host drift** (reported by `den doctor`; `den clean --host-drift` removes
   the Homebrew leaves after a typed confirmation of the exact list, and mise
-  tools are reported only): every Homebrew leaf and mise tool on the Mac that the Mac Brewfile does not
+  tools are reported only): every Homebrew leaf and mise tool on the Mac that the Mac Brewfile and active profile file do not
   declare, e.g. `asdf nvm pyenv go dog gcx pi-coding-agent qemu mosh aria2
-  coreutils bash p7zip unar scrcpy ideviceinstaller xcodegen xdelta rsync
-  opentunnel` and everything in the VM-only row. Undeclared **casks** (apps) are
+  coreutils bash p7zip unar scrcpy ideviceinstaller xcodegen xdelta rsync`
+  and everything in the VM-only row the active profile does not declare
+  (`opentunnel` is drift on the work profile; the personal profile installs it
+  on the Mac). Undeclared **casks** (apps) are
   reported but never removed by den.
 
-`Brewfile` is the Mac list, `Brewfile.linux` the VM list. The mise global
-config is written only in the VM. `den doctor` on the Mac reports host drift:
-Homebrew leaves and mise installs that no Brewfile declares, with the command
-to remove each. Nothing is uninstalled without `den clean --host-drift` and a
+`Brewfile` is the Mac list (plus the active `profiles/<profile>.Brewfile`
+fragment), `Brewfile.linux` the VM list. The mise global config is written in
+the VM, and on the Mac by `host-mise` from `profiles/<profile>.mise.toml`.
+`den doctor` on the Mac reports host drift: Homebrew leaves and mise installs
+that no Brewfile or active profile mise file declares, with the command to
+remove each. Nothing is uninstalled without `den clean --host-drift` and a
 typed confirmation.
 
+### Permissions host rows
+
+With `DEN_HOST_AGENTS=1` (the `personal` profile), `den permissions` and
+`den doctor` add three host agent rows: Full Disk Access, Accessibility and
+Screen Recording (`host_agents_fda`, `host_agents_accessibility`,
+`host_agents_screen_recording`). Each is manual check only: the probe reports
+`unknown`, so a row is never counted as a missing required grant. With
+`DEN_HOST_AGENTS=0` (the `work` profile) the rows are hidden.
+`den permissions fix` (force walk) includes these three rows: it opens their
+panes and reports each as opened/done for a manual check, never claiming a
+read-only detector; preflight still walks only missing required grants. den
+makes no TCC edits in either case.
+
 ## VM guest
+
+The `vm` phase needs `brew` (`lib/phases/70-vm.sh`): it creates and starts
+the VM and provisions the guest. `vm-login` runs after `vm` in the same lane,
+needs `secrets vm`, and configures Obsidian Sync after the interactive pass.
+`den_preflight_hook_vm` runs its guest gh, acastro2, `ob login`/`sync-setup`
+and Remote Control prompts when either `vm` or `vm-login` is selected; it can
+prompt only once the VM exists. On a fresh sign-in run the hook finds no VM,
+`vm` creates it, and `vm-login` skips with fix `den fix` (or skips for missing
+secrets when signed out of 1Password). The `den fix` pass loads secrets, runs
+the prompts in preflight (setting `DEN_VM_LOGIN_CHANGED=1`), and `vm-login`
+syncs keys and the relay token and reprovisions the guest so the Obsidian
+service is configured. When no prompt ran and logins/sync setup are complete,
+`vm-login` is ok and does not reprovision.
 
 The VM is the dev box: it gets every key in `den.json`, its own `gh` login
 (no SSH agent forwarding from the Mac), and a container engine.

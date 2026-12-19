@@ -14,6 +14,10 @@ _Avoid_: setup, install, provisioning
 A named, individually selectable unit of a bootstrap run.
 _Avoid_: step, section, task
 
+**Profile**:
+A named set of machine overrides in `profiles/` that chooses what installs on the Mac: `personal` for the VM plus host tools and agents, `work` for the VM only.
+_Avoid_: mode, flavor, preset
+
 **Managed install**:
 A tool this repo installs directly at a path it owns.
 _Avoid_: tool, package, dependency

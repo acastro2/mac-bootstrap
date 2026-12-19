@@ -256,7 +256,7 @@ sync_config_repo() {
 }
 
 phase_config_repos() {
-  local failed="" user="" fix="den up --only=config-repos"
+  local failed="" user="" fix="den up --only=config-repos" opencode_install="" kb_bin=""
   CONFIG_REPOS_TOKEN=""
   if user=$(config_repos_gh_user); then
     local rc=0
@@ -279,6 +279,28 @@ phase_config_repos() {
     failed="$failed skills"
   fi
   config_repos_repin_harness
+  # Refresh the CLI links the config repos carry (jev, jev-mcp) and the kb
+  # wrapper in ~/.local/bin after every sync.
+  opencode_install="$HOME/.config/opencode/bin/install.sh"
+  if [ -x "$opencode_install" ]; then
+    if "$opencode_install" >/dev/null 2>&1; then
+      ui_step "refreshed OpenCode CLI links in ~/.local/bin"
+    else
+      ui_warn "$opencode_install failed; ~/.local/bin/jev may be stale"
+    fi
+  fi
+  kb_bin="$HOME/.agents/skills/kb/bin/kb"
+  if [ -x "$kb_bin" ]; then
+    if ! mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+      ui_warn "could not create ~/.local/bin for kb"
+    elif [ "$(readlink "$HOME/.local/bin/kb" 2>/dev/null)" != "$kb_bin" ]; then
+      if ln -sfn "$kb_bin" "$HOME/.local/bin/kb" 2>/dev/null; then
+        ui_step "linked ~/.local/bin/kb -> $kb_bin"
+      else
+        ui_warn "could not link ~/.local/bin/kb -> $kb_bin"
+      fi
+    fi
+  fi
   if [ -n "$failed" ]; then
     den_fail "these config repos failed to sync:$failed" "$fix"
   fi

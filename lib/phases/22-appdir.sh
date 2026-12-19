@@ -20,6 +20,12 @@ phase_appdir() {
     if [ -z "$app" ] || [ ! -d "$sys/$app" ]; then
       continue
     fi
+    # Only brew-installed casks are den's to move or bounce. An app someone
+    # put in /Applications by hand stays there.
+    if ! den_registry_cask_installed "$token"; then
+      ui_info "$app is in $sys but not installed by brew; left alone"
+      continue
+    fi
     # Jamf/MDM owns the /Applications copy: keep it, drop den's duplicate.
     if den_app_external "$app"; then
       if [ ! -e "$appdir/$app" ]; then
