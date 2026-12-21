@@ -34,6 +34,7 @@ bun        = "1.5.0"    # pinned: the harness runtime (alex-skills docs/specs/ha
 "npm:@playwright/test" = "latest"   # Node CLI for codegen, trace viewer, ad-hoc
 "npm:@playwright/mcp"  = "latest"   # Microsoft's official Playwright MCP server
 "npm:ctx7"             = "latest"   # Context7 documentation CLI
+"npm:cf"               = "latest"   # Cloudflare unified CLI (replaces wrangler)
 "aqua:terraform-linters/tflint" = "latest"
 
 [settings]
