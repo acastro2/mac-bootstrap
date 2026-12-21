@@ -576,6 +576,7 @@ ec2_sso_profile() {
 # True when the local SSM tunnel answers with an SSH banner within 5 s.
 # A raw TCP banner read needs no ControlMaster or secrets; to_run bounds it.
 ec2_fast_probe() {
+  # shellcheck disable=SC2016  # Perl snippet is single-quoted on purpose.
   to_run 5 perl -MIO::Socket::INET -e '
     my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0],
       Proto => "tcp", Timeout => 3) or exit 1;

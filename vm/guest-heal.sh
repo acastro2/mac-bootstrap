@@ -46,7 +46,7 @@ fi
 # 1. Docker: the Rex server and dev containers need the daemon.
 if command -v docker >/dev/null 2>&1; then
   docker info >/dev/null 2>&1 || sudo systemctl start docker >/dev/null 2>&1 || say "docker did not start"
-  id -nG "${USER:-$(id -un)}" | grep -qw docker || say "docker group missing; the vm phase adds it, then restart the VM once"
+  id -nG "${USER:-$(id -un)}" | grep -w docker >/dev/null || say "docker group missing; the vm phase adds it, then restart the VM once"
 else
   say "docker is not installed yet (den up --only=vm)"
 fi

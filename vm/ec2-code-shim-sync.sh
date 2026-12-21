@@ -21,6 +21,7 @@ if [ ! -f "$SRC" ]; then
 fi
 
 # Remote side: no single quotes here, so the whole script nests in "$HOST" "bash -c '...'".
+# shellcheck disable=SC2016  # expanded in the remote shell, not here.
 remote='set -eu
 dst="$HOME/.local/bin/code"
 tmp=$(mktemp "${TMPDIR:-/tmp}/code-shim.XXXXXX") || exit 1
