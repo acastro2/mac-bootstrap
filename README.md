@@ -1,3 +1,13 @@
+> **Archived:** This repository has been consolidated into [acastro2/setup](https://github.com/acastro2/setup) and archived.
+>
+> Migrate an existing host (dry-run first):
+>
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/acastro2/setup/main/scripts/migrate-host.sh | bash -s -- --dry-run
+> ```
+
+---
+
 # den
 
 Sets up a Mac and its agent VM, then keeps both healthy. **A fresh Mac takes two passes:** the first run creates and starts the VM; after you sign in to 1Password, `den fix` loads secrets, runs the VM's gh/Obsidian login prompts against the existing VM, and `vm-login` configures Obsidian Sync. On the `work` profile the first run also starts before `~/.config/den/local.env` exists: run `den setup` (or fill `local.env`), then run `den up` again so the work git identity, vault and backup overrides apply.
