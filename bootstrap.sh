@@ -198,5 +198,26 @@ if [ ! -x "$REPO_DIR/bin/den" ]; then
   exit 1
 fi
 
+# 1Password must live in /Applications for browser integration; the CLI comes
+# from its cask. Both install before den up, and a failure warns and continues.
+if [ "$(uname -s)" = Darwin ]; then
+  if [ ! -d /Applications/1Password.app ]; then
+    ui_step "installing 1Password into /Applications"
+    if brew install --cask --appdir=/Applications 1password >/dev/null 2>&1; then
+      ui_ok "1Password installed"
+    else
+      ui_warn "could not install 1Password; install it from 1password.com"
+    fi
+  fi
+  if ! command -v op >/dev/null 2>&1; then
+    ui_step "installing the 1Password CLI"
+    if brew install --cask 1password-cli >/dev/null 2>&1; then
+      ui_ok "1Password CLI installed"
+    else
+      ui_warn "could not install 1password-cli; install it from 1password.com/downloads"
+    fi
+  fi
+fi
+
 # config.env is read only from the clone, never from $PWD.
 exec "$REPO_DIR/bin/den" up "$@"

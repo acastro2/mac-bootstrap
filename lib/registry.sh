@@ -129,29 +129,61 @@ den_registry_print() {
   esac
 }
 
+# den_profile_brewfile: the active profile's Brewfile fragment, empty when there
+# is none. The profile is chosen by den_config_load (default personal).
+den_profile_brewfile() {
+  local file="${DEN_ROOT:-}/profiles/${DEN_PROFILE:-personal}.Brewfile"
+  if [ -r "$file" ]; then
+    printf '%s' "$file"
+  fi
+}
+
+# den_brewfile_files <file>: print the Brewfile paths a consumer reads. The Mac
+# Brewfile is followed by the active profile fragment.
+den_brewfile_files() {
+  local file=${1:-} base="${DEN_ROOT:-}/Brewfile" frag=""
+  if [ -z "$file" ]; then
+    return 0
+  fi
+  if [ -r "$file" ]; then
+    printf '%s\n' "$file"
+  fi
+  if [ "$file" = "$base" ] && [ "$(den_os)" = macos ]; then
+    frag=$(den_profile_brewfile) || frag=""
+    if [ -n "$frag" ] && [ "$frag" != "$file" ]; then
+      printf '%s\n' "$frag"
+    fi
+  fi
+}
+
 # Print "token|App.app" for every cask in the Mac Brewfile that lands in the
 # default appdir. A cask with its own appdir: (1Password) is not ours to move.
 den_registry_cask_apps() {
-  local brewfile=${DEN_ROOT:-}/Brewfile token rest apps app
-  if [ ! -r "$brewfile" ] || ! command -v brew >/dev/null 2>&1 ||
+  local base=${DEN_ROOT:-}/Brewfile file token rest apps app
+  if [ ! -r "$base" ] || ! command -v brew >/dev/null 2>&1 ||
     ! command -v jq >/dev/null 2>&1; then
     return 0
   fi
-  while IFS='|' read -r token rest; do
-    if [ -z "$token" ]; then
+  while IFS= read -r file; do
+    if [ -z "$file" ]; then
       continue
     fi
-    case $rest in
-      *appdir:*) continue ;;
-    esac
-    apps=$(brew info --cask --json=v2 "$token" </dev/null 2>/dev/null |
-      jq -r '.casks[0].artifacts[] | select(.app) | .app[] | strings' 2>/dev/null) || apps=""
-    printf '%s\n' "$apps" | while IFS= read -r app; do
-      if [ -n "$app" ]; then
-        printf '%s|%s\n' "$token" "$app"
+    while IFS='|' read -r token rest; do
+      if [ -z "$token" ]; then
+        continue
       fi
-    done
-  done < <(sed -n 's/^[[:space:]]*cask "\([^"]*\)"\(.*\)$/\1|\2/p' "$brewfile")
+      case $rest in
+        *appdir:*) continue ;;
+      esac
+      apps=$(brew info --cask --json=v2 "$token" </dev/null 2>/dev/null |
+        jq -r '.casks[0].artifacts[] | select(.app) | .app[] | strings' 2>/dev/null) || apps=""
+      printf '%s\n' "$apps" | while IFS= read -r app; do
+        if [ -n "$app" ]; then
+          printf '%s|%s\n' "$token" "$app"
+        fi
+      done
+    done < <(sed -n 's/^[[:space:]]*cask "\([^"]*\)"\(.*\)$/\1|\2/p' "$file")
+  done < <(den_brewfile_files "$base")
 }
 
 den_registry_system_appdir() {
@@ -218,13 +250,39 @@ den_registry_external_casks() {
   done < <(den_registry_cask_apps) | sort -u
 }
 
+# den_registry_cask_installed <token>: true when Homebrew owns the cask.
+den_registry_cask_installed() {
+  local token=${1:-} installed=""
+  [ -n "$token" ] || return 1
+  installed=$(brew list --cask 2>/dev/null) || installed=""
+  printf '%s\n' "$installed" | grep -Fxq -- "$token"
+}
+
+# Print "token|App.app" for casks whose app already sits in /Applications as a
+# user-owned copy brew does not own (not root/MDM-external, not in brew list
+# --cask). Manual installs there are left alone; brew bundle would fail on them.
+den_registry_unmanaged_casks() {
+  local token app sys
+  sys=$(den_registry_system_appdir)
+  while IFS='|' read -r token app; do
+    if [ -z "$app" ] || [ ! -d "$sys/$app" ] || den_app_external "$app"; then
+      continue
+    fi
+    if den_registry_cask_installed "$token"; then
+      continue
+    fi
+    printf '%s|%s\n' "$token" "$app"
+  done < <(den_registry_cask_apps)
+}
+
 # A managed app still outside ~/Applications is a doctor failure: an app there
 # needs admin for every self-update.
 den_registry_system_apps_check() {
   local sys token app found=0
   sys=$(den_registry_system_appdir)
   while IFS='|' read -r token app; do
-    if [ -z "$app" ] || [ ! -d "$sys/$app" ] || den_app_external "$app"; then
+    if [ -z "$app" ] || [ ! -d "$sys/$app" ] || den_app_external "$app" ||
+      ! den_registry_cask_installed "$token"; then
       continue
     fi
     printf '  ✗ %s still in %s (should be in ~/Applications; run den up --only=appdir)\n' "$app" "$sys"
@@ -298,10 +356,37 @@ den_doctor_registry() {
   return 1
 }
 
+# den_mise_profile_tools <file>: print the tool names a profile mise.toml
+# declares under [tools] (quoted keys keep their npm: prefix).
+den_mise_profile_tools() {
+  local file=${1:-}
+  if [ ! -r "$file" ]; then
+    return 0
+  fi
+  awk '
+    /^[[:space:]]*\[/ { in_tools = ($0 ~ /^[[:space:]]*\[tools\][[:space:]]*$/); next }
+    !in_tools { next }
+    /^[[:space:]]*"/ {
+      line = $0
+      sub(/^[[:space:]]*"/, "", line)
+      sub(/".*$/, "", line)
+      print line
+      next
+    }
+    /^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*=/ {
+      line = $0
+      sub(/^[[:space:]]*/, "", line)
+      sub(/[[:space:]]*=.*$/, "", line)
+      print line
+    }
+  ' "$file"
+}
+
 # Homebrew leaves and mise tools the Mac Brewfile does not declare. Drift is a
 # warning, never a failure: only den clean --host-drift removes anything.
 den_doctor_host_drift() {
   local brewfile=${DEN_ROOT:-}/Brewfile declared_formulae declared_casks name short version found=0
+  local mise_file="" mise_tools=" "
   if [ "$(den_os)" != macos ] || [ ! -r "$brewfile" ]; then
     return 0
   fi
@@ -333,9 +418,20 @@ den_doctor_host_drift() {
     done < <(brew list --cask 2>/dev/null)
   fi
   if command -v mise >/dev/null 2>&1; then
+    mise_file="${DEN_ROOT:-}/profiles/${DEN_PROFILE:-personal}.mise.toml"
+    if [ -r "$mise_file" ]; then
+      while IFS= read -r name; do
+        if [ -n "$name" ]; then
+          mise_tools="$mise_tools$name "
+        fi
+      done < <(den_mise_profile_tools "$mise_file")
+    fi
     while IFS=' ' read -r name version _source; do
       case ${name:-} in
         ''|Tool) continue ;;
+      esac
+      case $mise_tools in
+        *" $name "*) continue ;;
       esac
       printf '  ! mise %s %s is on the Mac (remove: mise uninstall %s@%s)\n' \
         "$name" "$version" "$name" "$version"
@@ -350,20 +446,26 @@ den_doctor_host_drift() {
 
 # Print "brew x", "cask y" and "tap z" for one Brewfile. A formula's tap prefix
 # is dropped: pattont/rex-agent-restore/rex-agent-restore prints rex-agent-restore.
+# The Mac Brewfile includes the active profile fragment.
 den_brewfile_entries() {
-  local file=${1:-} kind name
+  local file=${1:-} kind name f
   if [ -z "$file" ] || [ ! -r "$file" ]; then
     return 0
   fi
-  while IFS=' ' read -r kind name; do
-    if [ -z "$kind" ] || [ -z "$name" ]; then
+  while IFS= read -r f; do
+    if [ -z "$f" ] || [ ! -r "$f" ]; then
       continue
     fi
-    case $kind in
-      brew) name=${name##*/} ;;
-    esac
-    printf '%s %s\n' "$kind" "$name"
-  done < <(sed -E -n 's/^[[:space:]]*(brew|cask|tap) "([^"]+)".*/\1 \2/p' "$file")
+    while IFS=' ' read -r kind name; do
+      if [ -z "$kind" ] || [ -z "$name" ]; then
+        continue
+      fi
+      case $kind in
+        brew) name=${name##*/} ;;
+      esac
+      printf '%s %s\n' "$kind" "$name"
+    done < <(sed -E -n 's/^[[:space:]]*(brew|cask|tap) "([^"]+)".*/\1 \2/p' "$f")
+  done < <(den_brewfile_files "$file")
 }
 
 den_cmd_registry() {
@@ -387,6 +489,7 @@ den_cmd_registry() {
         esac
         shift
       done
+      den_config_load
       if den_doctor_registry; then
         exit 0
       fi

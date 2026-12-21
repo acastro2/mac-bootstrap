@@ -29,7 +29,7 @@ brew "lima"            # VM for coding agents; sized by the vm phase from this M
 brew "restic"          # encrypted copy of the VM (den vm backup)
 brew "shellcheck"
 brew "mkcert"           # one local CA for the harness page (https://localhost:4317)
-brew "mise"             # pins Bun 1.5.0 for the harness (the mise phase is VM-only)
+brew "mise"             # pins Bun 1.5.0 for the harness (mise in the VM, host-mise on the Mac)
 tap "openclaw/tap"
 brew "peekaboo"        # screenshots and screen inspection
 brew "pam-reattach"    # Touch ID for sudo inside tmux and ssh
@@ -42,6 +42,8 @@ cask_args appdir: "~/Applications"
 # integration. Install it with: brew install --cask --appdir=/Applications 1password
 cask "1password", args: { appdir: "/Applications" }
 cask "1password-cli"
+cask "tailscale-app"   # tailnet access to the Mac; installs in ~/Applications
+cask "onedrive"        # Obsidian and VM backup folder in ~/Library/CloudStorage
 cask "visual-studio-code"
 tap "anomalyco/tap"
 cask "obsidian"

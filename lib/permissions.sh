@@ -12,6 +12,7 @@ DEN_PERM_WALK_WHY=()
 DEN_PERM_WALK_APP=()
 DEN_PERM_WALK_PANE=()
 DEN_PERM_WALK_DET=()
+DEN_PERM_WALK_MANUAL=()
 DEN_PERM_WALK_COUNT=0
 
 DEN_PERM_REX_FETCHED=0
@@ -33,6 +34,13 @@ lima_login|Login item: Lima autostart|Lima starts its VM at login (io.lima-vm.au
 pam_tid|Touch ID for sudo|sudo asks for a finger, not a password|-|-|pam_tid|0
 devtools|Developer Tools|not needed; off is the recommendation|-|devtools|devtools|0
 EOF
+  if [ "${DEN_HOST_AGENTS:-0}" = 1 ]; then
+    cat <<'EOF'
+host_agents_fda|Host agents: Full Disk Access|host agents on this Mac read files across the disk and ~/Library|host_agents|allfiles|host_agents_full_disk_access|0
+host_agents_accessibility|Host agents: Accessibility|host agents type and click in apps; check by hand in the pane|host_agents|accessibility|host_agents_accessibility|0
+host_agents_screen_recording|Host agents: Screen Recording|host agents capture the screen; check by hand in the pane|host_agents|screencapture|host_agents_screen_recording|0
+EOF
+  fi
 }
 
 den_permissions_pane() {
@@ -60,6 +68,9 @@ den_permissions_app() {
         fi
       done
       printf '%s' "$HOME/Applications/Hex.app"
+      ;;
+    host_agents)
+      return 0
       ;;
   esac
 }
@@ -246,6 +257,12 @@ den_permissions_devtools_probe() {
   esac
 }
 
+den_permissions_host_agents_probe() { # what pane
+  local what=${1:-} pane=${2:-allfiles} url=""
+  url=$(den_permissions_pane "$pane")
+  printf 'unknown|manual check only (no read-only detector for host agents %s); pane: %s' "$what" "$url"
+}
+
 # Prints "status|detail"; status is granted, missing, unknown or info.
 den_permissions_probe() {
   case ${1:-} in
@@ -259,6 +276,9 @@ den_permissions_probe() {
     launchagent_lima) den_permissions_agent_probe io.lima-vm.autostart.agent ;;
     pam_tid) den_permissions_pam_probe ;;
     devtools) den_permissions_devtools_probe ;;
+    host_agents_full_disk_access|host_agents_fda) den_permissions_host_agents_probe "Full Disk Access" allfiles ;;
+    host_agents_accessibility) den_permissions_host_agents_probe "Accessibility" accessibility ;;
+    host_agents_screen_recording) den_permissions_host_agents_probe "Screen Recording" screencapture ;;
     *) printf 'unknown|no detector named %s' "${1:-}" ;;
   esac
 }
@@ -323,7 +343,10 @@ den_doctor_permissions() {
       *)
         msg="$line — ${detail:-check the pane}"
         if [ -n "$pane_url" ]; then
-          msg="$msg; pane: $pane_url"
+          case $msg in
+            *"$pane_url"*) ;;
+            *) msg="$msg; pane: $pane_url" ;;
+          esac
         fi
         den_permissions_line unknown "$msg"
         ;;
@@ -344,15 +367,27 @@ den_doctor_permissions() {
 # ── walkthrough ───────────────────────────────────────────────────────
 
 den_permissions_missing_scan() {
-  local id label why app_key pane_key detector required status n=0
+  local force=${1:-0} id label why app_key pane_key detector required status n=0
   DEN_PERM_WALK_COUNT=0
   while IFS='|' read -r id label why app_key pane_key detector required; do
-    if [ -z "$id" ] || [ "$required" != 1 ]; then
+    if [ -z "$id" ]; then
       continue
     fi
-    status=$(den_permissions_probe "$detector")
-    if [ "${status%%|*}" != missing ]; then
-      continue
+    if [ "$required" != 1 ]; then
+      # Only `den permissions fix` (force=1) walks the manual host agent rows;
+      # preflight walks only required grants that are missing.
+      if [ "$force" != 1 ]; then
+        continue
+      fi
+      case $id in
+        host_agents_*) ;;
+        *) continue ;;
+      esac
+    else
+      status=$(den_permissions_probe "$detector")
+      if [ "${status%%|*}" != missing ]; then
+        continue
+      fi
     fi
     DEN_PERM_WALK_ID[n]=$id
     DEN_PERM_WALK_LABEL[n]="$label"
@@ -360,13 +395,17 @@ den_permissions_missing_scan() {
     DEN_PERM_WALK_APP[n]=$app_key
     DEN_PERM_WALK_PANE[n]=$pane_key
     DEN_PERM_WALK_DET[n]=$detector
+    case $id in
+      host_agents_*) DEN_PERM_WALK_MANUAL[n]=1 ;;
+      *) DEN_PERM_WALK_MANUAL[n]=0 ;;
+    esac
     n=$((n + 1))
   done < <(den_permissions_rows)
   DEN_PERM_WALK_COUNT=$n
 }
 
 den_permissions_walk() {
-  local force=${1:-0} i n id label app pane probe status still="" changed_rex=0
+  local force=${1:-0} i n id label app pane probe status still="" changed_rex=0 manual_any=0
 
   if [ "$(den_os)" != macos ]; then
     ui_info "permissions: macOS only, nothing to walk"
@@ -377,7 +416,7 @@ den_permissions_walk() {
     return 0
   fi
   den_permissions_cache_clear
-  den_permissions_missing_scan
+  den_permissions_missing_scan "$force"
   n=$DEN_PERM_WALK_COUNT
   if [ "$n" -eq 0 ]; then
     if [ "$force" = 1 ]; then
@@ -414,16 +453,21 @@ den_permissions_walk() {
       ui_info "add this app (Finder shows it, drag it into the list): $app"
     fi
     if ui_confirm "Done?"; then
-      den_permissions_cache_clear
-      probe=$(den_permissions_probe "${DEN_PERM_WALK_DET[$i]}")
-      status=${probe%%|*}
-      if [ "$status" = granted ]; then
-        ui_ok "$label: granted"
-        case $id in
-          rex_*) changed_rex=1 ;;
-        esac
+      if [ "${DEN_PERM_WALK_MANUAL[$i]}" = 1 ]; then
+        manual_any=1
+        ui_ok "$label: pane opened (manual check; no read-only detector)"
       else
-        ui_warn "$label: not seen as granted yet; macOS can lag, or the row needs a re-add"
+        den_permissions_cache_clear
+        probe=$(den_permissions_probe "${DEN_PERM_WALK_DET[$i]}")
+        status=${probe%%|*}
+        if [ "$status" = granted ]; then
+          ui_ok "$label: granted"
+          case $id in
+            rex_*) changed_rex=1 ;;
+          esac
+        else
+          ui_warn "$label: not seen as granted yet; macOS can lag, or the row needs a re-add"
+        fi
       fi
     else
       ui_skip "$label: left for later"
@@ -435,10 +479,14 @@ den_permissions_walk() {
   fi
 
   den_permissions_cache_clear
-  den_permissions_missing_scan
+  den_permissions_missing_scan 0
   n=$DEN_PERM_WALK_COUNT
   if [ "$n" -eq 0 ]; then
-    ui_ok "permissions: every required grant is now in place"
+    if [ "$manual_any" = 1 ]; then
+      ui_ok "permissions: host agent panes opened (manual check)"
+    else
+      ui_ok "permissions: every required grant is now in place"
+    fi
     return 0
   fi
   for ((i = 0; i < n; i++)); do
@@ -467,6 +515,7 @@ den_preflight_hook_permissions() {
 
 den_cmd_permissions() {
   local sub=${1:-show} rc=0
+  den_config_load
   if [ "$(den_os)" != macos ]; then
     ui_info "permissions: macOS only, nothing to do here"
     exit 0

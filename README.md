@@ -1,6 +1,6 @@
 # den
 
-One command sets up a Mac and its agent VM, then keeps both healthy. You answer every question in the first minute, walk away, and come back to a working machine.
+Sets up a Mac and its agent VM, then keeps both healthy. **A fresh Mac takes two passes:** the first run creates and starts the VM; after you sign in to 1Password, `den fix` loads secrets, runs the VM's gh/Obsidian login prompts against the existing VM, and `vm-login` configures Obsidian Sync. On the `work` profile the first run also starts before `~/.config/den/local.env` exists: run `den setup` (or fill `local.env`), then run `den up` again so the work git identity, vault and backup overrides apply.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/den/img/den-light.svg">
@@ -64,7 +64,7 @@ On a fresh Mac:
 curl -fsSL https://raw.githubusercontent.com/acastro2/mac-bootstrap/main/bootstrap.sh | bash
 ```
 
-Stage 0 installs the Xcode Command Line Tools (they bring git), Homebrew, gum and jq, clones this repo, then runs `den up`. If git is still missing after that, it stops and says so.
+Stage 0 installs the Xcode Command Line Tools (they bring git), Homebrew, gum and jq, clones this repo, installs the 1Password app into `/Applications` and the 1Password CLI if missing (it warns and continues on failure), then runs `den up`. If git is still missing after that, it stops and says so.
 
 On a Mac that already has this repo:
 
@@ -72,10 +72,12 @@ On a Mac that already has this repo:
 den up
 ```
 
+**A fresh Mac takes two passes.** The first `den up` starts before you sign in to 1Password, so phases that need secrets skip; the other phases create and start the VM. Sign in to 1Password, then run `den fix`: preflight now finds the VM, prompts for gh and Obsidian logins, and `vm-login` syncs keys and configures Obsidian Sync. On a run that is already signed in, the VM still does not exist during preflight, so `vm-login` skips after the VM is created and tells you to run `den fix`; run it to do the logins and setup. On the `work` profile the first run also starts before `~/.config/den/local.env` exists: run `den setup` (or fill `local.env`), then run `den up` again explicitly so the work git identity, 1Password vault and backup overrides apply.
+
 **What you do in the first minute.** Preflight asks everything up front, so the rest runs while you are away:
 
 1. Your password once for sudo. After the Touch ID phase, sudo asks for your finger instead, in Rex tabs too.
-2. 1Password, if it is locked. den reads one Document, `den`, which holds every key.
+2. 1Password, if it is locked. den reads one Document, `den`, which holds every key. On a fresh Mac the first run can finish before you sign in to 1Password: sign in to 1Password, then run `den fix` (also the pass that signs in gh and Obsidian inside the VM once it exists).
 3. GitHub login for the Mac and for the VM (each is its own login, so the VM never borrows the Mac's SSH agent).
 4. Obsidian Sync login inside the VM, and which vault to sync.
 5. The macOS privacy clicks that no script can make (see [Permissions](#permissions)).
@@ -91,9 +93,9 @@ Then every phase runs unattended. Each one ends **done**, **skipped** (with the 
 | `den` | Dashboard: the VM, the browse relay and the tunnel right now, then the last run and what to run next. |
 | `den up [--only a,b] [--skip a,b] [--dry-run]` | Run the phases. `--dry-run` still runs preflight (in a terminal it can ask for sudo and sign you in), then lists each phase and what it needs. It runs no phase and writes `last-dry-run.json`, never `last-run.json`. |
 | `den fix` | Run again only what was skipped or failed last time. |
-| `den doctor [--strict]` | Read-only health: managed installs, host drift, permissions, the VM. `--strict` exits 1 when something is broken. |
+| `den doctor [--strict]` | Read-only health: managed installs, host drift, permissions, the VM, and move-readiness warnings. `--strict` exits 1 when something is broken; warnings never fail. |
 | `den phases` | Every phase, its toggle, what it needs, what it does. |
-| `den setup` | A short wizard that edits `config.env`. |
+| `den setup` | A short wizard: picks the profile (writes `~/.config/den/profile`) and writes machine values (`OP_VAULT`, `GIT_NAME`, `GIT_EMAIL`, `AGENT_VM` and the toggles; also the work git keys on `work`) to `~/.config/den/local.env` (mode 600), never the committed `config.env`. |
 | `den secrets import <file>` / `den secrets status` | Use a `den.json` file when 1Password is not reachable. Import records the file; the next run that writes the keys deletes it. |
 | `den vm up` / `down` / `restart` / `shell` / `status` / `logs` / `rebuild` / `obsidian-sync` | The agent VM. `down` really stops it: it turns off both login agents first, so nothing starts it again. `obsidian-sync` restarts the guest sync service. |
 | `den vm list` / `den vm <verb> <name>` | Workstation registry and provider contract for local Lima or cloud EC2. Built-ins are `local` (Lima) and `ec2`; named workstations use `~/.config/den/workstations/<name>.env`. Details: [docs/den/workstation.md](docs/den/workstation.md). |
@@ -107,17 +109,36 @@ Then every phase runs unattended. Each one ends **done**, **skipped** (with the 
 
 ![den phases: every phase, its toggle, what it needs, and what it does](docs/den/img/den-phases.png)
 
+## Profiles: personal or work
+
+A profile chooses what installs on the Mac. The **personal** profile is the default: the VM plus host dev tools, host mise toolchains, host agents, and the host agent privacy rows. The **work** profile is lean: the VM only, with Edge on the Mac and Bun on host mise.
+
+| Profile | `DEN_VM` | `DEN_HOST_MISE` | `DEN_HOST_AGENTS` | On the Mac |
+| --- | --- | --- | --- | --- |
+| `personal` (default) | 1 | 1 | 1 | common `Brewfile` + `profiles/personal.Brewfile` (host dev tools, personal apps), `profiles/personal.mise.toml` host runtimes, host agent permissions rows |
+| `work` | 1 | 0 | 0 | common `Brewfile` + `profiles/work.Brewfile` (Microsoft Edge), `profiles/work.mise.toml` (Bun only), no host agent permission rows |
+
+Selection, first match wins:
+
+1. `DEN_PROFILE` in the environment.
+2. The first line of `~/.config/den/profile` (written by `den setup`).
+3. `personal`.
+
+An unknown profile stops with the valid list. `DEN_PROFILE` belongs in the environment or the first line of `~/.config/den/profile`, not `~/.config/den/local.env`; a mismatch there stops with an error. A non-empty `DEN_PROFILE` passed to `den up` is saved to `~/.config/den/profile` after config load (never on `--dry-run`), so `DEN_PROFILE=work ... | bash` sticks for later `den up` runs. Config load order is `config.env`, then `profiles/<profile>.env`, then `~/.config/den/local.env` (machine overrides win).
+
+The `host-mise` phase writes `~/.config/mise/config.toml` from `profiles/<profile>.mise.toml` and runs `mise install`; `den doctor` host drift reads the active profile mise file. On the Mac, `brew bundle` merges the common `Brewfile` with the active profile fragment, so every Brewfile consumer includes the profile fragment. Casks that Jamf/MDM keeps in `/Applications` stay skipped; a manual user-owned app already in `/Applications` that brew does not own is also skipped with a warning naming the app and fix, so `brew bundle` does not fail on it. The appdir phase moves only brew-installed casks (`brew list --cask`) and Rex; it never runs `brew uninstall --cask` on an unmanaged app, and `den doctor` flags only brew-installed casks left in `/Applications`.
+
 ## Mac or VM: where each tool lives
 
-The VM is the dev box. The Mac keeps what needs the Mac.
+The VM is the dev box. The Mac keeps what needs the Mac. The `personal` profile adds host dev tools and personal agent apps on the Mac; the `work` profile stays lean.
 
 | Where | What |
 | --- | --- |
 | **Both** | Claude Code, OpenCode and their configs and skills, the Claude plugins enabled in `settings.json`, git, gh (alias `co`), the shell (zsh, Zim, starship, carapace, fzf, eza, bat, ripgrep, fd, jq, yq, neovim, gum), Rex Agent Restore, uv, ffmpeg |
-| **Mac only** | 1Password, Rex, Lima, VS Code with Remote-SSH, the browse relay, Obsidian, Hex and the scribe stack, peekaboo, Rectangle, the desktop apps, shellcheck for this repo, the Session Manager plugin cask |
-| **VM only** | mise and every toolchain (Node LTS, .NET LTS, latest Go, Python, OpenTofu, pnpm), Docker Engine, kubectl, k9s, helm, awscli, the Snowflake CLI, PostgreSQL (latest), redis, Playwright, browser-use, Unity Gateway (`ug`, `ucode`), Pants, the Session Manager plugin, `oc-watchdog` and `vm-disk-cleanup`, asdf, opentunnel, the Rex server, Obsidian Headless |
+| **Mac only** | 1Password, Rex, Lima, VS Code with Remote-SSH, the browse relay, Obsidian, Hex and the scribe stack, peekaboo, Rectangle, the desktop apps, shellcheck for this repo, the Session Manager plugin cask. Common `Brewfile` also adds Tailscale (`tailscale-app`) and OneDrive (`onedrive`). Personal profile adds host dev tools (Go, Node via mise, Docker/Colima, kubectl, Helm, awscli, Azure CLI, Snowflake CLI, Postgres, Redis, and more), apps (Brave, Claude, Codex, OpenCode desktop, Copilot CLI, and more) and `opentunnel` (`profiles/personal.Brewfile`; the VM also has it). |
+| **VM only** | mise and every toolchain (Node LTS, .NET LTS, latest Go, Python, OpenTofu, pnpm), Docker Engine, kubectl, k9s, helm, awscli, the Snowflake CLI, PostgreSQL (latest), redis, Playwright, browser-use, Unity Gateway (`ug`, `ucode`), Pants, the Session Manager plugin, `oc-watchdog` and `vm-disk-cleanup`, asdf, the Rex server, Obsidian Headless. On the work profile, everything except Bun stays in the VM. |
 
-`Brewfile` is the Mac list, `Brewfile.linux` is the VM list. `den doctor` on the Mac reports anything installed that the Mac `Brewfile` does not declare, with the command to remove it. A VM-only tool installed on the Mac counts as drift too. Nothing is removed until you run `den clean --host-drift` and confirm.
+`Brewfile` is the Mac list, `Brewfile.linux` is the VM list. `profiles/<profile>.Brewfile` is the profile fragment spliced into the Mac `Brewfile`. `den doctor` on the Mac reports anything installed that the Mac `Brewfile` and active profile fragment do not declare, with the command to remove it. A VM-only tool installed on the Mac counts as drift too, except tools the personal profile declares (Colima, Docker, Copilot CLI, Claude/Codex/OpenCode desktop, opentunnel). Nothing is removed until you run `den clean --host-drift` and confirm.
 
 ## How a run flows
 
@@ -234,11 +255,11 @@ Everything secret is in one 1Password Document named `den` (file `den.json`):
 }
 ```
 
-`env` becomes `~/.config/zsh/.api-keys.zsh` (mode 600, single-quoted, so a `$` in a key is never expanded). If 1Password is not reachable, put the file at `~/den.json` or run `den secrets import <file>`. den validates it and uses it. The run that writes the keys deletes the file and says so. den does not upload it anywhere: if 1Password does not hold the `den` Document yet, save it there before your next Mac. No secret is ever written to this public repo, a log, or a command line, with two exceptions: `opencode service set password` and the gated MCP URL passed to `claude mcp add`. Neither CLI takes the value any other way, so it shows in the process list for about a second.
+`env` becomes `~/.config/zsh/.api-keys.zsh` (mode 600, single-quoted, so a `$` in a key is never expanded) and `~/.config/opencode/.secrets/<KEY>` (directory mode 700, files mode 600, every valid env key), which the OpenCode config reads through `{file:...}` MCP references such as jev, context7 and exa. If 1Password is not reachable, put the file at `~/den.json` or run `den secrets import <file>`. den validates it and uses it. If `op` is missing or 1Password is not signed in, den warns you to sign in to 1Password and run `den fix`. The run that writes the keys deletes the file and says so. den does not upload it anywhere: if 1Password does not hold the `den` Document yet, save it there before your next Mac. No secret is ever written to this public repo, a log, or a command line, with two exceptions: `opencode service set password` and the gated MCP URL passed to `claude mcp add`. Neither CLI takes the value any other way, so it shows in the process list for about a second.
 
 ## Permissions
 
-macOS does not let any script grant privacy permissions without MDM, so den checks them and walks you through the required panes once. The login-item rows are only reported, with the fix. Grant them to **Rex Server**, not to the Rex app, because every shell in a Rex tab belongs to the server.
+macOS does not let any script grant privacy permissions without MDM, so den checks them and walks you through the required panes once. The login-item rows are only reported, with the fix. Grant them to **Rex Server**, not to the Rex app, because every shell in a Rex tab belongs to the server. `den permissions fix` also walks the three host agent rows when `DEN_HOST_AGENTS=1`, opening each pane and reporting them as opened/done for a manual check (there is no read-only detector); preflight walks only missing required grants.
 
 | Grant | For |
 | --- | --- |
@@ -246,6 +267,7 @@ macOS does not let any script grant privacy permissions without MDM, so den chec
 | Rex Server: Accessibility, Screen Recording | peekaboo clicks, typing and screenshots from a Rex tab |
 | Hex: Microphone, Accessibility | dictation |
 | Login items: vm-up, Lima | the VM starts at login |
+| Host agents: Full Disk Access, Accessibility, Screen Recording | only shown when `DEN_HOST_AGENTS=1` (personal profile); manual check only (no read-only detector), never counted as a missing required grant. `den permissions fix` opens all three panes; hidden on work. |
 
 Browser control does not use Apple Events: it goes through the browse relay, so **Allow JavaScript from Apple Events** stays off in every browser.
 
@@ -253,7 +275,7 @@ den never enables Developer Tools mode, never calls `tccutil`, and never edits t
 
 ## Configuration
 
-`config.env` is public and committed: identity, repos, and one toggle per feature. Put machine-only overrides in `~/.config/den/local.env`.
+`config.env` is public and committed: identity, repos, and one toggle per feature. Put machine-only overrides in `~/.config/den/local.env`; `den setup` writes `OP_VAULT`, `GIT_NAME`, `GIT_EMAIL`, `AGENT_VM` and its toggles (and work keys) there (mode 600), never to `config.env`.
 
 | Toggle | Turns off |
 | --- | --- |
@@ -265,6 +287,14 @@ den never enables Developer Tools mode, never calls `tccutil`, and never edits t
 | `DEN_VM` | the agent VM and its login agent |
 | `DEN_BROWSE_TUNNEL` | VM agents driving the Mac browser |
 | `DEN_NIGHTLY` | the 04:00 nightly update agent (macOS LaunchAgent / EC2 systemd timer; `0` disables it) |
+| `DEN_HOST_MISE` | host mise toolchains on the Mac (`profiles/<profile>.mise.toml`) |
+| `DEN_HOST_AGENTS` | host agent permission rows on the Mac |
+
+Profiles set these toggles in `profiles/<profile>.env` after `config.env`: the personal profile turns `DEN_HOST_MISE` and `DEN_HOST_AGENTS` on; the work profile keeps them off.
+
+### Git identity
+
+Global `user.name` and `user.email` stay personal on both profiles. On a work Mac, set `GIT_WORK_NAME`, `GIT_WORK_EMAIL`, `GIT_WORK_ORGS` and `GIT_WORK_DIRS` in `~/.config/den/local.env` (`den setup` asks for the first three on the work profile). When `GIT_WORK_EMAIL` is set, the git phase writes `~/.config/git/work.gitconfig` and `~/.config/git/den-profile.gitconfig` with `includeIf` rules for the orgs (HTTPS and SSH) and directories, then includes it once from the global config. With `GIT_WORK_EMAIL` empty, no work config is written. Pushes to `GIT_PERSONAL_OWNERS` (default `acastro2`) use the `acastro2` gh account without changing the active account.
 
 To fork it: change `GIT_NAME`, `GIT_EMAIL`, `OP_VAULT`, the repo URLs and the toggles, create your own `den` Document, then run the one-liner with `REPO_URL` pointing at your fork.
 
@@ -274,15 +304,19 @@ Rex is the terminal. Its server runs in the VM, so a tab on the `vm` host is a z
 
 ## Moving to a new Mac
 
-1. On the old Mac: `den sessions export`. It writes a mode-600 tarball to `~/.local/state/den/exports/`, and says to carry it by AirDrop or USB.
-2. On the new Mac: run the one-liner, then `den sessions import <file>`.
+1. On the old Mac: push your config repos, then `den sessions export`. It writes a mode-600 tarball to `~/.local/state/den/exports/`, and says to carry it by AirDrop or USB. See [MIGRATION.md](MIGRATION.md) for the full checklist, including the `den doctor` move-readiness warnings.
+2. On the new personal Mac: run the one-liner, sign in to 1Password (then `den fix` if secrets were skipped), then `den sessions import <file>` and `browse pair` on the Mac.
+3. On a new work Mac: run `curl -fsSL https://raw.githubusercontent.com/acastro2/mac-bootstrap/main/bootstrap.sh | DEN_PROFILE=work bash` (it saves `work` to `~/.config/den/profile`; its first `den up` starts before `local.env` exists), pick `work` in `den setup` or fill `~/.config/den/local.env` for work git, vault, OneDrive, backup and orgs, then run `den up` again explicitly so those overrides apply; add the work `gh` login plus the `acastro2` login.
 
 Import checks every path in the archive, takes a snapshot of what it replaces, extracts to a temp folder, and only then swaps the files in. A bad archive leaves your current data untouched.
+
+`den doctor` prints move-readiness warnings for dirty or unpushed config repos (`~/.config/opencode`, `~/.claude`, `~/.agents/skills`) and for local private key files in `~/.ssh`. They are warnings only: `den doctor` exits 0. den's ssh phase uses the 1Password IdentityAgent, so import those keys into 1Password, or set `IdentityAgent` explicitly in `~/.ssh/config` to use the default agent; remove unused local files.
 
 ## When something goes wrong
 
 - **A phase was skipped.** The summary has the fix command. Run it, then `den fix`.
 - **`den doctor` shows host drift.** Something was installed outside the Brewfiles. Add it to the right Brewfile, or remove it with `den clean --host-drift`.
+- **`den doctor` shows a move-readiness warning.** Commit or push the config repo, or import local private key files in `~/.ssh` into 1Password (or set `IdentityAgent` in `~/.ssh/config` explicitly to the default agent, and remove unused local files). These are warnings; they never fail the run.
 - **Certificate or proxy errors.** Corporate TLS inspection (Cisco Umbrella, Secure Access, GSA). Drop the CA bundle at `~/.config/corporate-ca-bundle.pem`; the shell exports it to Node, Python, curl, git and the AWS SDKs.
 - **The VM is not coming back.** `den vm status`, then `den vm logs`. `den vm rebuild` starts over, and it asks you to type the VM name first.
 - **Typing in a VM Rex tab lags.** Run `bash vm/lag-probe.sh` on the Mac. It times each hop a keystroke crosses (SSH, the Rex API call, wakeup lag and CPU pressure in the guest) and changes nothing. In the VM, lag comes from agent load: at load 30 on 12 vCPUs (40-50% CPU pressure) a woken task waited up to 66 ms; at normal load, 3 ms. If the guest line is the slow one, close idle agents (`burn`) or give the VM more CPUs (`VM_CPUS` in `~/.config/den/local.env`). Do not cap the agents with a cgroup instead: an interleaved A/B (2026-12-14, 24 busy loops, CPU pressure ~55%) showed no p99 gain, and a CPUQuota made the worst wakeup worse (7.5 to 13.1 ms) through throttling bursts. When the `den-ec2` SSH alias exists, it also measures keystroke echo (`echo lima`, `echo ec2`), throughput (`thru lima`, `thru ec2`, and compressible text with and without `-C`), SSM TLS and TCP connect from the guest (`ssm`), and box wakeup and load (`ec2 box`). Read the two summary lines to split the path: compare `Lima hop` against `SSM + AWS + jump host` for keystroke lag, and compare `thru ec2` against `text` and `with -C` to see if SSM throughput throttles full-screen redraws.

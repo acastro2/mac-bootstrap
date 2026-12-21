@@ -1,0 +1,19 @@
+# Personal Mac host pins: write to ~/.config/mise/config.toml with host-mise.
+[tools]
+go         = "latest"
+node       = "lts"
+pnpm       = "10"
+python     = "3.12"
+dotnet     = "9"
+opentofu   = "latest"
+"npm:@playwright/test" = "latest"   # Node CLI for codegen, trace viewer, ad-hoc
+"npm:@playwright/mcp"  = "latest"   # Microsoft's official Playwright MCP server
+"npm:ctx7"             = "latest"   # Context7 documentation CLI
+# Trust excludes for AWS's 2026-08-14 release batch: those @smithy versions went out via
+# aws-sdk-bot without OIDC/provenance, tripping aube's no-downgrade policy. Verified legit.
+"npm:@earendil-works/pi-coding-agent" = { version = "latest", trust_policy_excludes = ["@smithy/core@3.33.0", "@smithy/node-http-handler@4.11.0"] }
+bun = "1.4.5"
+
+[settings]
+experimental = true
+python.github_attestations = false

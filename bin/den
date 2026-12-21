@@ -371,8 +371,14 @@ den_link_self() {
 }
 
 den_cmd_up() {
+  local requested_profile="${DEN_PROFILE:-}"
   den_parse_run_flags "$@"
   den_config_load
+  if [ -n "$requested_profile" ] && [ "${DEN_DRY_RUN:-0}" != 1 ]; then
+    if ! den_profile_write "$requested_profile"; then
+      ui_warn "could not save profile $requested_profile to $HOME/.config/den/profile"
+    fi
+  fi
   if ! den_lock_acquire up; then
     ui_err "another den run is active: $DEN_LOCK_HOLDER (wait for it to finish, or see ~/.local/state/den/nightly.log)"
     exit 1
