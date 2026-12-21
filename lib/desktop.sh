@@ -11,6 +11,7 @@
 # stops only the tunnel process group den started. No login material is copied.
 
 DEN_DESKTOP_SSM_PORT=43226
+DEN_DESKTOP_JUMP_TAG_DEFAULT="PR-USE2-BUILDER-TOOLS-SSMJUMP-VM01"
 DEN_DESKTOP_ERR=""
 
 den_desktop_usage() {
@@ -69,6 +70,68 @@ den_desktop_require_tools() {
     DEN_DESKTOP_ERR="session-manager-plugin not found (checked PATH, /opt/homebrew/bin, $HOME/.local/bin)"
     return 1
   fi
+  return 0
+}
+
+den_desktop_resolve_jump() { # sets DEN_SSM_JUMP to an Online SSM jump host; DEN_DESKTOP_ERR on failure
+  local old=${DEN_SSM_JUMP:-} tag status instances online ltime id best best_id
+  DEN_DESKTOP_ERR=""
+  if declare -F den_ec2_mac_path >/dev/null 2>&1; then
+    den_ec2_mac_path
+  fi
+  if ! command -v aws >/dev/null 2>&1; then
+    DEN_DESKTOP_ERR="aws CLI not found (checked PATH, /opt/homebrew/bin, $HOME/.local/bin)"
+    return 1
+  fi
+  tag=${DEN_DESKTOP_JUMP_TAG:-$DEN_DESKTOP_JUMP_TAG_DEFAULT}
+  export AWS_PAGER=""
+  if [ -n "$old" ]; then
+    if status=$(aws ssm describe-instance-information --profile "$DEN_AWS_PROFILE" --region "$DEN_AWS_REGION" \
+      --filters "Key=InstanceIds,Values=$old" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null); then
+      if [ "$status" = Online ]; then
+        return 0
+      fi
+    fi
+  fi
+  if ! instances=$(aws ec2 describe-instances --profile "$DEN_AWS_PROFILE" --region "$DEN_AWS_REGION" \
+    --filters "Name=tag:Name,Values=$tag" "Name=instance-state-name,Values=running" \
+    --query 'Reservations[].Instances[].[LaunchTime,InstanceId]' --output text 2>/dev/null); then
+    DEN_DESKTOP_ERR="AWS EC2 lookup failed while finding SSM jump host with Name tag $tag in $DEN_AWS_REGION (profile $DEN_AWS_PROFILE)"
+    return 1
+  fi
+  if ! online=$(aws ssm describe-instance-information --profile "$DEN_AWS_PROFILE" --region "$DEN_AWS_REGION" \
+    --filters Key=PingStatus,Values=Online --query 'InstanceInformationList[].InstanceId' --output text 2>/dev/null); then
+    DEN_DESKTOP_ERR="AWS SSM lookup failed while finding an Online SSM jump host with Name tag $tag in $DEN_AWS_REGION (profile $DEN_AWS_PROFILE)"
+    return 1
+  fi
+  online=" $(printf '%s' "$online" | tr '\t\r\n' '   ') "
+  best=""
+  while read -r ltime id; do
+    [ -n "${id:-}" ] || continue
+    case $online in
+      *" $id "*) ;;
+      *) continue ;;
+    esac
+    case $id in i-*) ;; *) continue ;; esac
+    best="$best$ltime $id
+"
+  done <<<"$instances"
+  if [ -z "$best" ]; then
+    DEN_DESKTOP_ERR="no Online SSM jump host found: no running EC2 instance with Name tag $tag in $DEN_AWS_REGION (profile $DEN_AWS_PROFILE) has SSM PingStatus Online"
+    return 1
+  fi
+  best_id=$(printf '%s' "$best" | LC_ALL=C sort -r | head -n 1)
+  best_id=${best_id#* }
+  if [ -n "$old" ]; then
+    if declare -F ui_info >/dev/null 2>&1; then
+      ui_info "configured SSM jump host $old is not Online; using Online jump host $best_id (Name tag $tag)"
+    fi
+  else
+    if declare -F ui_info >/dev/null 2>&1; then
+      ui_info "SSM jump host not configured; using Online jump host $best_id (Name tag $tag)"
+    fi
+  fi
+  DEN_SSM_JUMP=$best_id
   return 0
 }
 
@@ -312,6 +375,9 @@ den_desktop_tunnel_ensure() {
   fi
   if den_ec2_tunnel_port_open 127.0.0.1 "$DEN_DESKTOP_SSM_PORT"; then
     DEN_DESKTOP_ERR="127.0.0.1:$DEN_DESKTOP_SSM_PORT is already listening and not owned by den desktop"
+    return 1
+  fi
+  if ! den_desktop_resolve_jump; then
     return 1
   fi
   deadline=$(($(date +%s) + timeout))

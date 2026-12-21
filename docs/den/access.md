@@ -53,9 +53,10 @@ DEN_EC2_INSTANCE_ID=<ec2-instance-id>
 DEN_AWS_ACCOUNT_ID=<12-digit-account-id>
 ```
 
-`DEN_EC2_NAME` is optional and defaults to `den-ec2`. `DEN_SSM_JUMP` is required
-when `DEN_EC2_ACCESS=mac-ssm`. Use private RFC1918 IPv4 for `DEN_EC2_IP`. Den
-never edits `~/.ssh/config` and never writes AWS credentials.
+`DEN_EC2_NAME` is optional and defaults to `den-ec2`. `DEN_SSM_JUMP` is optional
+and may be omitted or empty when `DEN_EC2_ACCESS=mac-ssm`. A non-empty value
+must be a valid token. Use private RFC1918 IPv4 for `DEN_EC2_IP`. Den never edits
+`~/.ssh/config` and never writes AWS credentials.
 
 ## `DEN_EC2_ACCESS=mac-ssm` behavior
 
@@ -106,6 +107,26 @@ port 22 and listens only on Mac loopback `127.0.0.1:43226`. It runs as the
 current user, with no sudo, no root service and no Lima dependency. Den writes
 the tunnel log and state only under `~/.local/state/den/desktop` (directory mode
 700, files mode 600).
+
+### Jump host auto-discovery
+
+The SSM jump host rotates daily (a GitHub Actions job terminates it and starts a
+replacement). The live host has the EC2 `Name` tag
+`PR-USE2-BUILDER-TOOLS-SSMJUMP-VM01`.
+
+Before `den desktop up` starts an SSM session (`lib/desktop.sh`,
+`den_desktop_resolve_jump`), den checks the SSM `PingStatus` of `DEN_SSM_JUMP`:
+
+- If `DEN_SSM_JUMP` is set and its `PingStatus` is `Online`, den uses it.
+- Otherwise den finds running EC2 instances in `DEN_AWS_REGION` with Name tag
+  `PR-USE2-BUILDER-TOOLS-SSMJUMP-VM01` that also report SSM `PingStatus` `Online`,
+  and picks the newest `LaunchTime` (a tie takes one id deterministically). It sets
+  `DEN_SSM_JUMP` to that id for this run only and logs the change. It never
+  rewrites `~/.config/den/link.env`.
+- If no such instance is found, or the AWS lookups fail, `den desktop up` fails
+  with a clear error naming the tag and the region, and it starts no session.
+
+You do not need to update `DEN_SSM_JUMP` in `link.env` after a rotation.
 
 ### Pinned `den-ec2` SSH alias
 
