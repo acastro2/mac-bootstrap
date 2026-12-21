@@ -49,6 +49,8 @@ BROWSE="$HOME/.local/bin/browse"
 REX_CLI="${REX_CLI:-$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex}"
 SSH_CFG="$HOME/.lima/$VM/ssh.config"
 EC2_SSH="${DEN_EC2_SSH_HOST:-den-ec2}"
+EC2_MAC_PORT="${DEN_EC2_MAC_PORT:-43226}"
+EC2_SSM_PID_FILE="${DEN_DESKTOP_STATE_DIR:-${DEN_STATE_DIR:-$HOME/.local/state/den}/desktop}/ssm.pid"
 EC2_MARKER="$STATE/ec2-bridge.enabled"
 # launchd gives a bare PATH; Homebrew goes AFTER the caller's PATH so a
 # caller's (or a test's) commands win.
@@ -571,10 +573,32 @@ ec2_sso_profile() {
   fi
 }
 
-# ControlPath=none so a stale multiplex master cannot fake success or hang.
-ec2_probe() {
-  to_run 15 ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no -o ControlPath=none \
-    "$EC2_SSH" true >/dev/null 2>&1
+# True when the local SSM tunnel answers with an SSH banner within 5 s.
+# A raw TCP banner read needs no ControlMaster or secrets; to_run bounds it.
+ec2_fast_probe() {
+  # shellcheck disable=SC2016  # Perl snippet is single-quoted on purpose.
+  to_run 5 perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0],
+      Proto => "tcp", Timeout => 3) or exit 1;
+    my $buf = "";
+    while (length($buf) < 7) {
+      my $n = sysread($s, $buf, 7 - length($buf), length($buf));
+      exit 1 unless defined $n && $n > 0;
+    }
+    exit($buf eq "SSH-2.0" ? 0 : 1);
+  ' "$EC2_MAC_PORT" >/dev/null 2>&1
+}
+
+# True only when ssm.pid names a process that is not running. A missing or
+# unreadable file is not proof (the tunnel may not be den-owned): the banner
+# probe decides then.
+ec2_ssm_pid_dead() {
+  local pid=""
+  [ -f "$EC2_SSM_PID_FILE" ] && [ ! -L "$EC2_SSM_PID_FILE" ] && [ -r "$EC2_SSM_PID_FILE" ] || return 1
+  pid=$(head -n 1 "$EC2_SSM_PID_FILE" 2>/dev/null | tr -d '[:space:]') || pid=""
+  case $pid in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 1 ] || return 1
+  ! kill -0 "$pid" 2>/dev/null
 }
 
 # True when the profile's AWS calls fail because the SSO token expired.
@@ -643,7 +667,7 @@ ec2_notify_renew() {
 
 ec2_bridge_loop() {
   local tunnel_pid="" watch_pid="" ports_pid="" sleep_pid="" tunnel_next=0 ports_next=0 now was_enabled=0
-  local probe_fail=0 probe_next=0 heal_next=0 rc=0 profile=""
+  local probe_fail=0 probe_next=0 heal_next=0 rc=0 profile="" fail_reason=""
   local renew_next=0 renew_notified=0
   local ports_host="${DEN_EC2_REX_HOST:-$EC2_SSH}"
   trap '[ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null || true; [ -n "${tunnel_pid:-}" ] && kill "$tunnel_pid" 2>/dev/null || true; if [ -n "${ports_pid:-}" ]; then kill "$ports_pid" 2>/dev/null || true; wait "$ports_pid" 2>/dev/null || true; fi; [ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT EXIT
@@ -665,52 +689,59 @@ ec2_bridge_loop() {
         fi
       fi
       if [ "$(ec2_access_mode)" = mac-ssm ] && [ "$now" -ge "$probe_next" ]; then
-        probe_next=$((now + 60))
-        if ec2_probe; then
+        probe_next=$((now + 5))
+        fail_reason=""
+        if ec2_ssm_pid_dead; then
+          fail_reason="plugin exited"
+        elif ec2_fast_probe; then
           probe_fail=0
           renew_next=0
           renew_notified=0
         else
           probe_fail=$((probe_fail + 1))
-          if [ "$probe_fail" -ge 2 ] && [ "$now" -ge "$heal_next" ]; then
-            rc=0
-            to_run 120 "$DEN_ROOT/bin/den" desktop up >>"$STATE/ec2-bridge.log" 2>&1 || rc=$?
-            if [ "$rc" -eq 0 ]; then
-              log "ec2: tunnel heal: ok"
-              probe_fail=0
-              heal_next=0
-              renew_next=0
-              renew_notified=0
-              if [ -n "$tunnel_pid" ]; then
-                kill "$tunnel_pid" 2>/dev/null || true
-                wait "$tunnel_pid" 2>/dev/null || true
-                tunnel_pid=""
-              fi
-              tunnel_next=0
-            else
-              log "ec2: tunnel heal: failed (exit $rc)"
-              heal_next=$(( $(date +%s) + 300 ))
-              profile=$(ec2_sso_profile)
-              if [ -n "$profile" ] && [ "$now" -ge "$renew_next" ] && ec2_sso_expired "$profile"; then
-                ec2_sso_renew "$profile"
-                rc=$?
-                if [ "$rc" -eq 0 ]; then
-                  log "ec2: sso renew: ok"
-                  heal_next=0
-                  probe_next=0
-                  renew_next=0
-                  renew_notified=0
+          if [ "$probe_fail" -ge 2 ]; then
+            fail_reason="banner fail x$probe_fail"
+          fi
+        fi
+        if [ -n "$fail_reason" ] && [ "$now" -ge "$heal_next" ]; then
+          log "ec2: tunnel heal: start ($fail_reason)"
+          rc=0
+          to_run 120 "$DEN_ROOT/bin/den" desktop up >>"$STATE/ec2-bridge.log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            log "ec2: tunnel heal: ok"
+            probe_fail=0
+            heal_next=0
+            renew_next=0
+            renew_notified=0
+            if [ -n "$tunnel_pid" ]; then
+              kill "$tunnel_pid" 2>/dev/null || true
+              wait "$tunnel_pid" 2>/dev/null || true
+              tunnel_pid=""
+            fi
+            tunnel_next=0
+          else
+            log "ec2: tunnel heal: failed (exit $rc)"
+            heal_next=$(( $(date +%s) + 300 ))
+            profile=$(ec2_sso_profile)
+            if [ -n "$profile" ] && [ "$now" -ge "$renew_next" ] && ec2_sso_expired "$profile"; then
+              ec2_sso_renew "$profile"
+              rc=$?
+              if [ "$rc" -eq 0 ]; then
+                log "ec2: sso renew: ok"
+                heal_next=0
+                probe_next=0
+                renew_next=0
+                renew_notified=0
+              else
+                if [ "$rc" -eq 2 ]; then
+                  log "ec2: sso renew: unavailable ($EC2_SSO_RENEW_MSG)"
                 else
-                  if [ "$rc" -eq 2 ]; then
-                    log "ec2: sso renew: unavailable ($EC2_SSO_RENEW_MSG)"
-                  else
-                    log "ec2: sso renew: failed ($EC2_SSO_RENEW_MSG)"
-                  fi
-                  renew_next=$(( $(date +%s) + 3600 ))
-                  if [ "$renew_notified" = 0 ]; then
-                    renew_notified=1
-                    ec2_notify_renew
-                  fi
+                  log "ec2: sso renew: failed ($EC2_SSO_RENEW_MSG)"
+                fi
+                renew_next=$(( $(date +%s) + 3600 ))
+                if [ "$renew_notified" = 0 ]; then
+                  renew_notified=1
+                  ec2_notify_renew
                 fi
               fi
             fi
@@ -769,7 +800,11 @@ ec2_bridge_loop() {
       renew_notified=0
       state_set ec2-ports.warned ""
     fi
-    sleep 10 &
+    if [ "$(ec2_access_mode)" = mac-ssm ]; then
+      sleep 5 &
+    else
+      sleep 10 &
+    fi
     sleep_pid=$!
     wait "$sleep_pid" 2>/dev/null || true
     sleep_pid=""

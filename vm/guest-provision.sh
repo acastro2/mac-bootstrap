@@ -92,7 +92,7 @@ rm -f "$sudoers_tmp"
 # linux-image-virtual meta, which never pulls -extra, so a kernel upgrade would
 # boot without zram. The linux-image-generic meta pulls -extra with every
 # kernel (same -generic image here), so install it too.
-zram_on() { swapon --show=NAME --noheadings 2>/dev/null | grep -q '^/dev/zram'; }
+zram_on() { swapon --show=NAME --noheadings 2>/dev/null | grep '^/dev/zram' >/dev/null; }
 if zram_on && dpkg -s linux-image-generic >/dev/null 2>&1; then
   : # zram swap on and -extra tracks the kernel; nothing to do
 else

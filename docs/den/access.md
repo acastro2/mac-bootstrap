@@ -156,11 +156,14 @@ so the future `broker` mode keeps the same clients and alias.
 | `den desktop status` | Read-only. Prints config, process ownership, AWS checks, tunnel state on 127.0.0.1:43226, alias state, SSH reachability and log path. Creates no files and starts or kills nothing. |
 | `den desktop help` | Usage text. |
 
-When the EC2 bridge is enabled (`~/.local/state/rex-vm/ec2-bridge.enabled`), the
-vm-up login agent probes `ssh den-ec2` every 60 s. After 2 consecutive probe
-failures it runs `den desktop up` once, bounded to 120 s, and logs the result.
-A failed heal waits 300 s before the next heal attempt; probes continue. Heal
-success restarts the bridge `ssh -L` forward at once.
+When the EC2 bridge is enabled (`~/.local/state/rex-vm/ec2-bridge.enabled`),
+the vm-up login agent probes the tunnel `127.0.0.1:43226` for an `SSH-2.0`
+banner every 5 s. Two failed probes in a row, or a dead PID in `ssm.pid`, run
+`den desktop up` once, bounded to 120 s, and log the result. A failed heal
+waits 300 s before the next heal attempt; probes continue. Heal success
+restarts the bridge `ssh -L` forward at once. A dead or stalled tunnel is
+detected in about 10 s and heals at once; VS Code Remote-SSH reconnects by
+itself because its server waits up to 3 h for the client.
 
 If a heal fails, vm-up runs `aws sts get-caller-identity --profile
 $DEN_AWS_PROFILE` (profile read from `~/.config/den/link.env` as data). When
